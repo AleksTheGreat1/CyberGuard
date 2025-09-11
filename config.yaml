@@ -1,0 +1,7 @@
+
+db_file: cyberguard.db
+log_files:
+  - logs/auth.log
+failed_login_threshold: 5
+failed_login_window_seconds: 60
+alerts_file: alerts.txt

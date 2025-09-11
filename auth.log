@@ -1,0 +1,7 @@
+
+Sep 11 16:50:01 myhost sshd[1234]: Failed password for invalid user admin from 192.168.1.100 port 22 ssh2
+Sep 11 16:50:02 myhost sshd[1235]: Failed password for invalid user admin from 192.168.1.100 port 22 ssh2
+Sep 11 16:50:03 myhost sshd[1236]: Failed password for invalid user admin from 192.168.1.100 port 22 ssh2
+Sep 11 16:50:04 myhost sshd[1237]: Failed password for invalid user admin from 192.168.1.100 port 22 ssh2
+Sep 11 16:50:05 myhost sshd[1238]: Failed password for invalid user admin from 192.168.1.100 port 22 ssh2
+2025-09-11T16:51:00Z,INFO,User jane logged in from 10.0.0.5
