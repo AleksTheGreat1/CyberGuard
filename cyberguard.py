@@ -72,7 +72,7 @@ def raise_alert(conn, alert_type, details, alerts_file=None):
     cur.execute('INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details) VALUES (?, ?, ?, ?)', (ts_epoch, ts_iso, alert_type, details))
     conn.commit()
     text = f"[ALERT] {ts_iso} {alert_type}: {details}"
-    print(text)
+    print(text, flush=True)
     if alerts_file:
         with open(alerts_file, 'a') as f:
             f.write(text + "\n")
@@ -84,7 +84,9 @@ def detect_failed_login_threshold(conn, entry, threshold, window_seconds, alerts
     cur = conn.cursor()
     cur.execute('SELECT COUNT(*) FROM logs WHERE event_type = ? AND src_ip = ? AND ts_epoch >= ?', ('failed_login', entry['src_ip'], cutoff))
     count = cur.fetchone()[0]
-    if count >= threshold:
+    # Alert once, when the threshold is first crossed, not on every
+    # subsequent failure in the same burst.
+    if count == threshold:
         details = f"{count} failed logins from {entry['src_ip']} in the last {window_seconds} seconds"
         raise_alert(conn, 'multiple_failed_logins', details, alerts_file=alerts_file)
 
