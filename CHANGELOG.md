@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.1 — 2026-12-28
+
+Small operability update, preparing for the closed loop.
+
+- `--summary` flag: event/alert roll-up with most-denied agents and top
+  failed-login sources.
+- Config validation with friendly errors (positive-integer thresholds,
+  non-empty `log_files`) instead of tracebacks.
+- 14 tests passing.
+
 ## v0.2.0 — 2026-12-28
 
 CyberGuard becomes the detection half of Markovski Systems.

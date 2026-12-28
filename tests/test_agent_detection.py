@@ -99,3 +99,29 @@ class TestAgentDetection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSummaryAndConfig(unittest.TestCase):
+    def test_summary_reports_alerts_and_agents(self):
+        from cyberguard import summary
+        tmp = tempfile.TemporaryDirectory()
+        conn = init_db(os.path.join(tmp.name, "t.db"))
+        sample = os.path.join(os.path.dirname(__file__), "..",
+                              "logs", "scopr_audit.log")
+        process_file(sample, conn, dict(CFG, alerts_file=None,
+                                        alerts_json_file=None))
+        text = summary(conn)
+        self.assertIn("agent_scope_probing", text)
+        self.assertIn("crm_agent", text)
+        conn.close()
+        tmp.cleanup()
+
+    def test_invalid_config_rejected(self):
+        from cyberguard import load_config
+        tmp = tempfile.TemporaryDirectory()
+        bad = os.path.join(tmp.name, "bad.yaml")
+        with open(bad, "w") as f:
+            f.write("agent_denial_threshold: -1\n")
+        with self.assertRaises(ValueError):
+            load_config(bad)
+        tmp.cleanup()

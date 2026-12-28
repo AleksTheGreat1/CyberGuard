@@ -1,5 +1,5 @@
 # CyberGuard - Lightweight Python log analyzer and anomaly detector
-# v0.2.0: Scopr audit-telemetry ingestion and AI-agent behaviour detection.
+# v0.2.x: Scopr audit-telemetry ingestion and AI-agent behaviour detection.
 import hashlib
 import json
 import re
@@ -11,7 +11,7 @@ import time
 import sys
 from datetime import datetime, timezone
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 def now_epoch():
@@ -289,6 +289,37 @@ def process_file(path, conn, cfg, follow=False):
                     alerts_json_file=alerts_json_file)
 
 
+def summary(conn):
+    """Human-readable roll-up of stored events and alerts."""
+    lines = ["CyberGuard summary", "=" * 40]
+    total = conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
+    lines.append(f"Events stored: {total}")
+    for event_type, count in conn.execute(
+            "SELECT event_type, COUNT(*) FROM logs"
+            " GROUP BY event_type ORDER BY COUNT(*) DESC"):
+        lines.append(f"  {event_type}: {count}")
+    alerts = conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+    lines.append(f"Alerts raised: {alerts}")
+    for severity, alert_type, count in conn.execute(
+            "SELECT severity, alert_type, COUNT(*) FROM alerts"
+            " GROUP BY severity, alert_type ORDER BY COUNT(*) DESC"):
+        lines.append(f"  [{severity}] {alert_type}: {count}")
+    agents = conn.execute(
+        "SELECT agent_id, COUNT(*) FROM logs WHERE agent_id IS NOT NULL"
+        " AND outcome = 'denied' GROUP BY agent_id"
+        " ORDER BY COUNT(*) DESC LIMIT 5").fetchall()
+    if agents:
+        lines.append("Most-denied agents:")
+        lines += [f"  {a}: {c} denials" for a, c in agents]
+    ips = conn.execute(
+        "SELECT src_ip, COUNT(*) FROM logs WHERE event_type = 'failed_login'"
+        " GROUP BY src_ip ORDER BY COUNT(*) DESC LIMIT 5").fetchall()
+    if ips:
+        lines.append("Top failed-login sources:")
+        lines += [f"  {ip}: {c}" for ip, c in ips]
+    return "\n".join(lines)
+
+
 def load_config(path):
     with open(path) as f:
         cfg = yaml.safe_load(f) or {}
@@ -303,6 +334,16 @@ def load_config(path):
     cfg.setdefault("agent_window_seconds", 300)
     cfg.setdefault("agent_token_velocity_threshold", 20)
     cfg.setdefault("agent_token_velocity_window_seconds", 60)
+    for key in ("failed_login_threshold", "failed_login_window_seconds",
+                "agent_denial_threshold", "scope_probing_threshold",
+                "agent_window_seconds", "agent_token_velocity_threshold",
+                "agent_token_velocity_window_seconds"):
+        value = cfg[key]
+        if not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                f"config: {key} must be a positive integer, got {value!r}")
+    if not isinstance(cfg["log_files"], list) or not cfg["log_files"]:
+        raise ValueError("config: log_files must be a non-empty list")
     return cfg
 
 
@@ -316,6 +357,8 @@ def main():
                         help="Process the log files once and exit")
     parser.add_argument("--tail", action="store_true",
                         help="Follow logs like tail -f, process new lines")
+    parser.add_argument("--summary", action="store_true",
+                        help="Print an event/alert summary and exit")
     parser.add_argument("--version", action="store_true",
                         help="Print version and exit")
     args = parser.parse_args()
@@ -323,8 +366,15 @@ def main():
         print(f"CyberGuard {__version__}")
         return
 
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as e:
+        print(f"CyberGuard: {e}", file=sys.stderr)
+        sys.exit(2)
     conn = init_db(cfg["db_file"])
+    if args.summary:
+        print(summary(conn))
+        return
 
     for lf in cfg["log_files"]:
         if not os.path.exists(lf):

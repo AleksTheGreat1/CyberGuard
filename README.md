@@ -62,6 +62,15 @@ credentials after revocation:
 
 Running it again produces no duplicate events or alerts.
 
+## Summary report
+
+```bash
+python cyberguard.py --config config.yaml --summary
+```
+
+Prints stored-event counts, alerts by severity and type, most-denied
+agents, and top failed-login sources.
+
 ## Live demo
 
 In one terminal, follow the log:
@@ -102,7 +111,7 @@ CyberGuard raises a single alert as the threshold is crossed.
 python -m unittest discover -s tests -v
 ```
 
-Twelve tests cover syslog, ISO and Scopr JSON parsing, SSH threshold
+Fourteen tests cover syslog, ISO and Scopr JSON parsing, SSH threshold
 detection, agent denial-burst / scope-probing / revoked-activity /
 token-velocity rules, idempotent ingestion, and end-to-end sample runs.
 
