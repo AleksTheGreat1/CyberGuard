@@ -146,7 +146,7 @@ MIT — see `LICENSE`.
 
 Future versions are licensed under the Business Source License 1.1. See LICENSE. Earlier versions released under MIT remain MIT. Commercial use requires a separate licence.
 
-## Closed loop: automatic revocation (v0.3.0)
+## Closed loop: automatic revocation (v0.2.2)
 
 CyberGuard can automatically revoke a rogue agent in Scopr when a
 high/critical agent alert fires (denial burst, scope probing, revoked

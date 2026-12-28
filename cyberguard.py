@@ -17,7 +17,7 @@ import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 
-__version__ = "0.3.0"
+__version__ = "0.2.2"
 
 
 def now_epoch():
