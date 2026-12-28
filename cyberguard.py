@@ -1,44 +1,120 @@
-
 # CyberGuard - Lightweight Python log analyzer and anomaly detector
-import re, sqlite3, argparse, yaml, os, time, sys
+# v0.2.0: Scopr audit-telemetry ingestion and AI-agent behaviour detection.
+import hashlib
+import json
+import re
+import sqlite3
+import argparse
+import yaml
+import os
+import time
+import sys
 from datetime import datetime, timezone
+
+__version__ = "0.2.0"
+
 
 def now_epoch():
     return int(time.time())
 
+
 def iso_now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _ensure_column(conn, table, column, ddl):
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
 
 def init_db(db_file):
     conn = sqlite3.connect(db_file, timeout=10)
     cur = conn.cursor()
-    cur.executescript(open(os.path.join(os.path.dirname(__file__), 'sql', 'init.sql')).read())
+    schema_path = os.path.join(os.path.dirname(__file__), "sql", "init.sql")
+    with open(schema_path) as f:
+        cur.executescript(f.read())
+    # Migrate pre-v0.2 databases in place.
+    for col, ddl in [("event_id", "TEXT"), ("agent_id", "TEXT"),
+                     ("outcome", "TEXT"), ("scope", "TEXT"), ("reason", "TEXT")]:
+        _ensure_column(conn, "logs", col, ddl)
+    for col, ddl in [("severity", "TEXT NOT NULL DEFAULT 'medium'"),
+                     ("agent_id", "TEXT"), ("src_ip", "TEXT")]:
+        _ensure_column(conn, "alerts", col, ddl)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_event_id "
+        "ON logs(event_id) WHERE event_id IS NOT NULL")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_logs_agent_ts "
+        "ON logs(agent_id, ts_epoch)")
     conn.commit()
     return conn
 
+
 # Parse syslog and simple CSV-like ISO lines
-SYSLOG_RE = re.compile(r'^(?P<month>\w{3})\s+(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+(?P<host>\S+)\s+(?P<proc>[^:]+):\s+(?P<msg>.*)$')
-FAILED_LOGIN_RE = re.compile(r'Failed password for(?: invalid user)?\s+(?P<user>\S+) from (?P<ip>\d+\.\d+\.\d+\.\d+)')
+SYSLOG_RE = re.compile(
+    r"^(?P<month>\w{3})\s+(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
+    r"(?P<host>\S+)\s+(?P<proc>[^:]+):\s+(?P<msg>.*)$")
+FAILED_LOGIN_RE = re.compile(
+    r"Failed password for(?: invalid user)?\s+(?P<user>\S+) "
+    r"from (?P<ip>\d+\.\d+\.\d+\.\d+)")
+
+
+def parse_scopr_line(line):
+    """Parse a Scopr structured JSON audit line (v0.3.0 telemetry)."""
+    try:
+        rec = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(rec, dict) or "event_type" not in rec or "agent_id" not in rec:
+        return None
+    ts = rec.get("timestamp", "")
+    try:
+        ts_epoch = int(
+            datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
+    except Exception:
+        ts_epoch, ts = now_epoch(), iso_now()
+    details = rec.get("details") or {}
+    return {
+        "ts_epoch": ts_epoch, "ts_iso": ts,
+        "event_type": "scopr:" + str(rec["event_type"]),
+        "src_ip": None, "username": None,
+        "message": rec.get("description", ""),
+        "raw": line,
+        "event_id": rec.get("event_id"),
+        "agent_id": rec.get("agent_id"),
+        "outcome": rec.get("outcome"),
+        "scope": rec.get("scope"),
+        "reason": details.get("reason"),
+    }
+
 
 def parse_line(line):
     line = line.strip()
+    if line.startswith("{"):
+        parsed = parse_scopr_line(line)
+        if parsed:
+            return parsed
     # try ISO log style: "2025-09-11T16:51:00Z,INFO,Message"
-    if line and ',' in line and line[0].isdigit():
-        parts = line.split(',', 2)
+    if line and "," in line and line[0].isdigit():
+        parts = line.split(",", 2)
         if len(parts) >= 3:
             try:
                 ts = parts[0]
-                ts_epoch = int(datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp())
-                return {'ts_epoch': ts_epoch, 'ts_iso': ts, 'event_type': 'info', 'src_ip': None, 'username': None, 'message': parts[2], 'raw': line}
+                ts_epoch = int(datetime.fromisoformat(
+                    ts.replace("Z", "+00:00")).timestamp())
+                return {"ts_epoch": ts_epoch, "ts_iso": ts,
+                        "event_type": "info", "src_ip": None, "username": None,
+                        "message": parts[2], "raw": line}
             except Exception:
                 pass
     m = SYSLOG_RE.match(line)
     if m:
-        msg = m.group('msg')
+        msg = m.group("msg")
         # Build a timestamp with current year
-        month_str = m.group('month')
-        day = int(m.group('day'))
-        timestr = m.group('time')
+        month_str = m.group("month")
+        day = int(m.group("day"))
+        timestr = m.group("time")
         year = datetime.now().year
         ts_text = f"{month_str} {day} {year} {timestr} +0000"
         try:
@@ -48,53 +124,148 @@ def parse_line(line):
         except Exception:
             ts_epoch = now_epoch()
             ts_iso = iso_now()
-        # check for failed login
         fm = FAILED_LOGIN_RE.search(msg)
         if fm:
-            return {'ts_epoch': ts_epoch, 'ts_iso': ts_iso, 'event_type': 'failed_login', 'src_ip': fm.group('ip'), 'username': fm.group('user'), 'message': msg, 'raw': line}
-        # no special pattern found
-        return {'ts_epoch': ts_epoch, 'ts_iso': ts_iso, 'event_type': 'info', 'src_ip': None, 'username': None, 'message': msg, 'raw': line}
+            return {"ts_epoch": ts_epoch, "ts_iso": ts_iso,
+                    "event_type": "failed_login", "src_ip": fm.group("ip"),
+                    "username": fm.group("user"), "message": msg, "raw": line}
+        return {"ts_epoch": ts_epoch, "ts_iso": ts_iso, "event_type": "info",
+                "src_ip": None, "username": None, "message": msg, "raw": line}
     # fallback, unknown line
     return None
 
-def insert_log(conn, entry):
-    cur = conn.cursor()
-    cur.execute('''INSERT INTO logs (ts_epoch, ts_iso, event_type, src_ip, username, message, raw)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                (entry['ts_epoch'], entry['ts_iso'], entry['event_type'], entry.get('src_ip'), entry.get('username'), entry.get('message'), entry.get('raw')))
-    conn.commit()
-    return cur.lastrowid
 
-def raise_alert(conn, alert_type, details, alerts_file=None):
+def insert_log(conn, entry):
+    """Insert an event; returns row id, or None if already ingested.
+
+    Idempotency: Scopr events dedupe on their event_id; other lines dedupe
+    on a SHA-256 fingerprint of the raw line, so re-running over the same
+    log never double-counts.
+    """
+    event_id = entry.get("event_id") or hashlib.sha256(
+        entry["raw"].encode()).hexdigest()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR IGNORE INTO logs (ts_epoch, ts_iso, event_type, src_ip,"
+        " username, message, raw, event_id, agent_id, outcome, scope, reason)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (entry["ts_epoch"], entry["ts_iso"], entry["event_type"],
+         entry.get("src_ip"), entry.get("username"), entry.get("message"),
+         entry.get("raw"), event_id, entry.get("agent_id"),
+         entry.get("outcome"), entry.get("scope"), entry.get("reason")))
+    conn.commit()
+    return cur.lastrowid if cur.rowcount else None
+
+
+def raise_alert(conn, alert_type, details, alerts_file=None,
+                severity="medium", agent_id=None, src_ip=None,
+                alerts_json_file=None):
     ts_epoch = now_epoch()
     ts_iso = iso_now()
     cur = conn.cursor()
-    cur.execute('INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details) VALUES (?, ?, ?, ?)', (ts_epoch, ts_iso, alert_type, details))
+    cur.execute(
+        "INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details, severity,"
+        " agent_id, src_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (ts_epoch, ts_iso, alert_type, details, severity, agent_id, src_ip))
     conn.commit()
-    text = f"[ALERT] {ts_iso} {alert_type}: {details}"
+    text = f"[ALERT:{severity}] {ts_iso} {alert_type}: {details}"
     print(text, flush=True)
     if alerts_file:
-        with open(alerts_file, 'a') as f:
+        with open(alerts_file, "a") as f:
             f.write(text + "\n")
+    if alerts_json_file:
+        record = {"timestamp": ts_iso, "alert_type": alert_type,
+                  "severity": severity, "agent_id": agent_id,
+                  "src_ip": src_ip, "details": details}
+        with open(alerts_json_file, "a") as f:
+            f.write(json.dumps(record) + "\n")
 
-def detect_failed_login_threshold(conn, entry, threshold, window_seconds, alerts_file=None):
-    if entry['event_type'] != 'failed_login' or not entry.get('src_ip'):
+
+def detect_failed_login_threshold(conn, entry, threshold, window_seconds,
+                                  alerts_file=None, alerts_json_file=None):
+    if entry["event_type"] != "failed_login" or not entry.get("src_ip"):
         return
-    cutoff = entry['ts_epoch'] - window_seconds
+    cutoff = entry["ts_epoch"] - window_seconds
     cur = conn.cursor()
-    cur.execute('SELECT COUNT(*) FROM logs WHERE event_type = ? AND src_ip = ? AND ts_epoch >= ?', ('failed_login', entry['src_ip'], cutoff))
+    cur.execute(
+        "SELECT COUNT(*) FROM logs WHERE event_type = ? AND src_ip = ?"
+        " AND ts_epoch >= ?",
+        ("failed_login", entry["src_ip"], cutoff))
     count = cur.fetchone()[0]
     # Alert once, when the threshold is first crossed, not on every
     # subsequent failure in the same burst.
     if count == threshold:
-        details = f"{count} failed logins from {entry['src_ip']} in the last {window_seconds} seconds"
-        raise_alert(conn, 'multiple_failed_logins', details, alerts_file=alerts_file)
+        details = (f"{count} failed logins from {entry['src_ip']} "
+                   f"in the last {window_seconds} seconds")
+        raise_alert(conn, "multiple_failed_logins", details,
+                    alerts_file=alerts_file, severity="high",
+                    src_ip=entry["src_ip"],
+                    alerts_json_file=alerts_json_file)
+
+
+REVOKED_REASONS = {"agent_revoked", "token_version_obsolete"}
+
+
+def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
+                           alerts_json_file=None):
+    """Rules over Scopr audit telemetry: AI-agent behaviour detection."""
+    if not entry["event_type"].startswith("scopr:") or not entry.get("agent_id"):
+        return
+    agent = entry["agent_id"]
+    window = cfg.get("agent_window_seconds", 300)
+    cutoff = entry["ts_epoch"] - window
+    cur = conn.cursor()
+
+    def fire(alert_type, details, severity):
+        raise_alert(conn, alert_type, details, alerts_file=alerts_file,
+                    severity=severity, agent_id=agent,
+                    alerts_json_file=alerts_json_file)
+
+    # Revoked / obsolete credentials presented again: immediate, critical.
+    if entry.get("reason") in REVOKED_REASONS:
+        fire("revoked_agent_activity",
+             f"Agent {agent} presented credentials after revocation "
+             f"({entry['reason']})", "critical")
+        return
+
+    if entry.get("outcome") == "denied":
+        threshold = cfg.get("agent_denial_threshold", 3)
+        count = cur.execute(
+            "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
+            " AND outcome = 'denied' AND ts_epoch >= ?",
+            (agent, cutoff)).fetchone()[0]
+        if count == threshold:
+            fire("agent_denial_burst",
+                 f"Agent {agent} denied {count} times in {window} seconds",
+                 "high")
+        # Scope probing: denied across several distinct scopes.
+        probe_threshold = cfg.get("scope_probing_threshold", 3)
+        scopes = cur.execute(
+            "SELECT COUNT(DISTINCT scope) FROM logs WHERE agent_id = ?"
+            " AND outcome = 'denied' AND scope IS NOT NULL"
+            " AND ts_epoch >= ?", (agent, cutoff)).fetchone()[0]
+        if scopes == probe_threshold:
+            fire("agent_scope_probing",
+                 f"Agent {agent} denied across {scopes} distinct scopes in "
+                 f"{window} seconds - possible scope probing", "high")
+
+    if entry["event_type"] == "scopr:token_issued":
+        velocity = cfg.get("agent_token_velocity_threshold", 20)
+        vwindow = cfg.get("agent_token_velocity_window_seconds", 60)
+        count = cur.execute(
+            "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
+            " AND event_type = 'scopr:token_issued' AND ts_epoch >= ?",
+            (agent, entry["ts_epoch"] - vwindow)).fetchone()[0]
+        if count == velocity:
+            fire("agent_token_velocity",
+                 f"Agent {agent} minted {count} tokens in {vwindow} seconds",
+                 "medium")
+
 
 def process_file(path, conn, cfg, follow=False):
-    alerts_file = cfg.get('alerts_file')
-    seen = 0
-    with open(path, 'r') as fh:
-        # if following, seek to end first, otherwise start at beginning
+    alerts_file = cfg.get("alerts_file")
+    alerts_json_file = cfg.get("alerts_json_file")
+    with open(path, "r") as fh:
         if follow:
             fh.seek(0, os.SEEK_END)
         else:
@@ -105,39 +276,62 @@ def process_file(path, conn, cfg, follow=False):
                 if follow:
                     time.sleep(0.5)
                     continue
-                else:
-                    break
+                break
             parsed = parse_line(line)
-            if parsed:
-                insert_log(conn, parsed)
-                detect_failed_login_threshold(conn, parsed, cfg.get('failed_login_threshold', 5), cfg.get('failed_login_window_seconds', 60), alerts_file=alerts_file)
+            if parsed and insert_log(conn, parsed) is not None:
+                detect_failed_login_threshold(
+                    conn, parsed, cfg.get("failed_login_threshold", 5),
+                    cfg.get("failed_login_window_seconds", 60),
+                    alerts_file=alerts_file,
+                    alerts_json_file=alerts_json_file)
+                detect_agent_anomalies(
+                    conn, parsed, cfg, alerts_file=alerts_file,
+                    alerts_json_file=alerts_json_file)
+
 
 def load_config(path):
     with open(path) as f:
-        cfg = yaml.safe_load(f)
-    # set defaults
-    cfg.setdefault('db_file', 'cyberguard.db')
-    cfg.setdefault('log_files', ['logs/auth.log'])
-    cfg.setdefault('failed_login_threshold', 5)
-    cfg.setdefault('failed_login_window_seconds', 60)
-    cfg.setdefault('alerts_file', 'alerts.txt')
+        cfg = yaml.safe_load(f) or {}
+    cfg.setdefault("db_file", "cyberguard.db")
+    cfg.setdefault("log_files", ["logs/auth.log"])
+    cfg.setdefault("failed_login_threshold", 5)
+    cfg.setdefault("failed_login_window_seconds", 60)
+    cfg.setdefault("alerts_file", "alerts.txt")
+    cfg.setdefault("alerts_json_file", "alerts.jsonl")
+    cfg.setdefault("agent_denial_threshold", 3)
+    cfg.setdefault("scope_probing_threshold", 3)
+    cfg.setdefault("agent_window_seconds", 300)
+    cfg.setdefault("agent_token_velocity_threshold", 20)
+    cfg.setdefault("agent_token_velocity_window_seconds", 60)
     return cfg
 
+
 def main():
-    parser = argparse.ArgumentParser(description='CyberGuard, simple log-based anomaly detector')
-    parser.add_argument('--config', '-c', default='config.yaml', help='Path to config.yaml')
-    parser.add_argument('--run-once', action='store_true', help='Process the log files once and exit')
-    parser.add_argument('--tail', action='store_true', help='Follow logs like tail -f, process new lines')
+    parser = argparse.ArgumentParser(
+        description="CyberGuard, log-based anomaly detector "
+                    "(SSH + AI-agent telemetry)")
+    parser.add_argument("--config", "-c", default="config.yaml",
+                        help="Path to config.yaml")
+    parser.add_argument("--run-once", action="store_true",
+                        help="Process the log files once and exit")
+    parser.add_argument("--tail", action="store_true",
+                        help="Follow logs like tail -f, process new lines")
+    parser.add_argument("--version", action="store_true",
+                        help="Print version and exit")
     args = parser.parse_args()
+    if args.version:
+        print(f"CyberGuard {__version__}")
+        return
 
     cfg = load_config(args.config)
-    conn = init_db(cfg['db_file'])
+    conn = init_db(cfg["db_file"])
 
-    for lf in cfg['log_files']:
+    for lf in cfg["log_files"]:
         if not os.path.exists(lf):
             print(f"Log file {lf} not found, skipping")
             continue
         process_file(lf, conn, cfg, follow=args.tail)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

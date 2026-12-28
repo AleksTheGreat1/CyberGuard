@@ -1,10 +1,17 @@
 # CyberGuard — Python Threat Detection Prototype
 
 CyberGuard is a lightweight, self-hosted Python prototype for detecting
-intrusion-like events in system logs. It parses syslog-style and ISO-timestamp
-log lines, stores events in a local SQLite database for correlation, and raises
-SIEM-style alerts when behaviour crosses a configurable threshold — for
-example, repeated failed SSH logins from the same IP inside a short window.
+intrusion-like events in system logs **and anomalous AI-agent behaviour**.
+It parses syslog-style and ISO-timestamp log lines plus
+[Scopr](https://github.com/markovskisystems/scopr) structured JSON audit
+telemetry, stores events in a local SQLite database for correlation, and
+raises SIEM-style alerts when behaviour crosses a configurable threshold —
+repeated failed SSH logins from one IP, or an AI agent probing scopes it
+was never granted.
+
+It is the detection half of [Markovski Systems](https://github.com/markovskisystems):
+Scopr authorizes agent actions, CyberGuard watches what agents actually do.
+*Authorize. Observe. Detect.*
 
 It is a portfolio project demonstrating Python, Linux scripting, SQL, log
 parsing, and security automation. It runs entirely locally with no external
@@ -19,7 +26,15 @@ services.
 - Detects brute-force patterns: when failed logins from one IP reach the
   configured threshold inside the configured window, it raises exactly one
   `multiple_failed_logins` alert for that burst.
-- Writes alerts to the console, to `alerts.txt`, and to the `alerts` table.
+- Detects AI-agent anomalies in Scopr telemetry:
+  - `agent_denial_burst` — an agent denied repeatedly in a short window
+  - `agent_scope_probing` — denials across several distinct scopes
+  - `revoked_agent_activity` (critical) — credentials presented after revocation
+  - `agent_token_velocity` — abnormal token-minting rate
+- Idempotent ingestion: Scopr events dedupe on `event_id`, other lines on a
+  SHA-256 fingerprint, so re-running over a log never double-counts.
+- Writes severity-tagged alerts to the console, `alerts.txt`, structured
+  JSON lines in `alerts.jsonl`, and the `alerts` table.
 - Ships with a sample log, a bash log-feed simulator for live demos, and a
   unit test suite.
 
@@ -34,12 +49,18 @@ pip install -r requirements.txt
 python cyberguard.py --config config.yaml --run-once
 ```
 
-Expected output — the sample log contains five failed logins from one IP
-inside five seconds, which crosses the default threshold:
+Expected output — the sample logs contain five failed logins from one IP,
+plus a Scopr agent probing three ungranted scopes and then presenting
+credentials after revocation:
 
 ```text
-[ALERT] 2026-12-28T08:17:41+00:00 multiple_failed_logins: 5 failed logins from 192.168.1.100 in the last 60 seconds
+[ALERT:high] ... multiple_failed_logins: 5 failed logins from 192.168.1.100 in the last 60 seconds
+[ALERT:high] ... agent_denial_burst: Agent crm_agent denied 3 times in 300 seconds
+[ALERT:high] ... agent_scope_probing: Agent crm_agent denied across 3 distinct scopes in 300 seconds
+[ALERT:critical] ... revoked_agent_activity: Agent crm_agent presented credentials after revocation (agent_revoked)
 ```
+
+Running it again produces no duplicate events or alerts.
 
 ## Live demo
 
@@ -68,6 +89,12 @@ CyberGuard raises a single alert as the threshold is crossed.
 | `failed_login_threshold` | `5` | Failed logins that trigger an alert |
 | `failed_login_window_seconds` | `60` | Correlation window |
 | `alerts_file` | `alerts.txt` | Alert output file |
+| `alerts_json_file` | `alerts.jsonl` | Structured JSON alert lines |
+| `agent_denial_threshold` | `3` | Agent denials that trigger an alert |
+| `scope_probing_threshold` | `3` | Distinct denied scopes that trigger an alert |
+| `agent_window_seconds` | `300` | Agent correlation window |
+| `agent_token_velocity_threshold` | `20` | Tokens minted that trigger an alert |
+| `agent_token_velocity_window_seconds` | `60` | Token velocity window |
 
 ## Tests
 
@@ -75,16 +102,17 @@ CyberGuard raises a single alert as the threshold is crossed.
 python -m unittest discover -s tests -v
 ```
 
-Six tests cover syslog and ISO parsing, threshold detection (fires once per
-burst, silent below threshold and outside the window), and an end-to-end run
-over the sample log.
+Twelve tests cover syslog, ISO and Scopr JSON parsing, SSH threshold
+detection, agent denial-burst / scope-probing / revoked-activity /
+token-velocity rules, idempotent ingestion, and end-to-end sample runs.
 
 ## Project layout
 
 ```text
 cyberguard.py        Main application: CLI, parsing, detection
 config.yaml          Thresholds and file locations
-logs/auth.log        Sample log (brute-force burst + a normal login)
+logs/auth.log        Sample SSH log (brute-force burst + a normal login)
+logs/scopr_audit.log Sample Scopr audit telemetry (scope probing + revocation)
 scripts/log_feed.sh  Bash simulator for live demos
 sql/init.sql         SQLite schema, applied automatically on startup
 tests/               Unit tests
@@ -92,11 +120,11 @@ tests/               Unit tests
 
 ## Known limitations
 
-- Detection currently covers one pattern (failed-login bursts). The event
-  store and parser are structured so further rules can be added.
+- Detection covers SSH failed-login bursts and Scopr agent anomalies; the
+  event store and parsers are structured so further rules can be added.
 - Syslog timestamps carry no year, so the current year is assumed.
-- Re-running `--run-once` over the same log re-ingests its events; use a
-  fresh database for a clean demo run.
+- Alerts are emitted, not yet acted on: automatic revocation via Scopr
+  (the closed loop) is the next step.
 
 ## License
 

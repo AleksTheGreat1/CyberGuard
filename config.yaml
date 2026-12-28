@@ -1,7 +1,14 @@
-
 db_file: cyberguard.db
 log_files:
   - logs/auth.log
+  - logs/scopr_audit.log
 failed_login_threshold: 5
 failed_login_window_seconds: 60
 alerts_file: alerts.txt
+alerts_json_file: alerts.jsonl
+# AI-agent (Scopr telemetry) detection
+agent_denial_threshold: 3
+scope_probing_threshold: 3
+agent_window_seconds: 300
+agent_token_velocity_threshold: 20
+agent_token_velocity_window_seconds: 60
