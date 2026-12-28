@@ -11,9 +11,10 @@ raises SIEM-style alerts when behaviour crosses a configurable threshold —
 repeated failed SSH logins from one IP, or an AI agent probing scopes it
 was never granted.
 
-It is the detection half of [Markovski Systems](https://github.com/markovskisystems):
-Scopr authorizes agent actions, CyberGuard watches what agents actually do.
-*Authorize. Observe. Detect.*
+It is the detection layer of the **Agent Referee**
+([Markovski Systems](https://github.com/markovskisystems)): Scopr registers
+what each agent may do, CyberGuard watches what agents actually do — and
+revokes rogues automatically. *Authorize. Observe. Detect. Prove.*
 
 It is a portfolio project demonstrating Python, Linux scripting, SQL, log
 parsing, and security automation. It runs entirely locally with no external
