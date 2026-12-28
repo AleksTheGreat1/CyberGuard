@@ -13,9 +13,11 @@ import yaml
 import os
 import time
 import sys
+import urllib.request
+import urllib.error
 from datetime import datetime, timezone
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 
 def now_epoch():
@@ -210,6 +212,38 @@ def detect_failed_login_threshold(conn, entry, threshold, window_seconds,
 REVOKED_REASONS = {"agent_revoked", "token_version_obsolete"}
 
 
+# --- Closed loop: CyberGuard -> Scopr automatic revocation ---
+_auto_revoked_agents = set()
+
+def revoke_agent_via_scopr(agent_id, cfg):
+    """POST to Scopr's admin revoke endpoint. Returns True on success.
+
+    Disabled unless cfg auto_revoke_enabled is true. Admin key is read from
+    the environment variable named by cfg scopr_admin_key_env
+    (default SCOPR_ADMIN_KEY) and is never logged.
+    """
+    if not cfg.get("auto_revoke_enabled"):
+        return False
+    if agent_id in _auto_revoked_agents:
+        return False
+    base = str(cfg.get("scopr_base_url", "http://127.0.0.1:8000")).rstrip("/")
+    key_env = cfg.get("scopr_admin_key_env", "SCOPR_ADMIN_KEY")
+    admin_key = os.environ.get(key_env, "")
+    if not admin_key:
+        return False
+    req = urllib.request.Request(
+        f"{base}/agents/{agent_id}/revoke", data=b"", method="POST",
+        headers={"X-Admin-Key": admin_key})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            ok = 200 <= resp.status < 300
+    except Exception:
+        return False
+    if ok:
+        _auto_revoked_agents.add(agent_id)
+    return ok
+
+
 def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                            alerts_json_file=None):
     """Rules over Scopr audit telemetry: AI-agent behaviour detection."""
@@ -224,6 +258,12 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         raise_alert(conn, alert_type, details, alerts_file=alerts_file,
                     severity=severity, agent_id=agent,
                     alerts_json_file=alerts_json_file)
+        if severity in ("high", "critical") and revoke_agent_via_scopr(agent, cfg):
+            raise_alert(conn, "agent_auto_revoked",
+                        f"CyberGuard automatically revoked agent {agent} "
+                        f"via Scopr after {alert_type}",
+                        alerts_file=alerts_file, severity="critical",
+                        agent_id=agent, alerts_json_file=alerts_json_file)
 
     # Revoked / obsolete credentials presented again: immediate, critical.
     if entry.get("reason") in REVOKED_REASONS:

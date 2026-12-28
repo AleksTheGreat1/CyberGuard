@@ -1,5 +1,7 @@
 # CyberGuard — Python Threat Detection Prototype
 
+[![tests](https://github.com/markovskisystems/CyberGuard/actions/workflows/tests.yml/badge.svg)](https://github.com/markovskisystems/CyberGuard/actions/workflows/tests.yml)
+
 CyberGuard is a lightweight, self-hosted Python prototype for detecting
 intrusion-like events in system logs **and anomalous AI-agent behaviour**.
 It parses syslog-style and ISO-timestamp log lines plus
@@ -143,3 +145,19 @@ MIT — see `LICENSE`.
 ## License
 
 Future versions are licensed under the Business Source License 1.1. See LICENSE. Earlier versions released under MIT remain MIT. Commercial use requires a separate licence.
+
+## Closed loop: automatic revocation (v0.3.0)
+
+CyberGuard can automatically revoke a rogue agent in Scopr when a
+high/critical agent alert fires (denial burst, scope probing, revoked
+credential reuse). Enable in `config.yaml`:
+
+```yaml
+auto_revoke_enabled: true
+scopr_base_url: http://127.0.0.1:8000
+scopr_admin_key_env: SCOPR_ADMIN_KEY
+```
+
+The admin key is read from the environment and never logged. Revocation
+happens once per agent and raises a critical `agent_auto_revoked` alert.
+Disabled by default.

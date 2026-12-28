@@ -12,3 +12,9 @@ scope_probing_threshold: 3
 agent_window_seconds: 300
 agent_token_velocity_threshold: 20
 agent_token_velocity_window_seconds: 60
+
+# Closed loop: automatically revoke rogue agents via Scopr.
+# Enable only where CyberGuard is trusted with the Scopr admin key.
+auto_revoke_enabled: false
+scopr_base_url: http://127.0.0.1:8000
+scopr_admin_key_env: SCOPR_ADMIN_KEY
