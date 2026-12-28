@@ -138,3 +138,8 @@ tests/               Unit tests
 ## License
 
 MIT — see `LICENSE`.
+
+
+## License
+
+Future versions are licensed under the Business Source License 1.1. See LICENSE. Earlier versions released under MIT remain MIT. Commercial use requires a separate licence.
