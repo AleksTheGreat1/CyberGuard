@@ -20,6 +20,13 @@ It is a portfolio project demonstrating Python, Linux scripting, SQL, log
 parsing, and security automation. It runs entirely locally with no external
 services.
 
+## Agent Referee sabotage signals (v0.2.3)
+
+CyberGuard watches for agents fighting the referee: claim-conflict bursts
+(turf wars), false "done" claims (fabricated completion), and contract
+abuse. High/critical alerts can auto-revoke the rogue via Scopr
+(disabled by default).
+
 ## What it does
 
 - Ingests and parses syslog-style lines (including `sshd` failed-login

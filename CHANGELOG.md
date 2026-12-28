@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.3 — 2026-12-29
+
+Agent Referee step 4: sabotage signals.
+
+- `agent_claim_conflict_burst` (high): repeated referee claim conflicts
+  — turf-war behaviour against other agents' resources.
+- `agent_false_done_claim` (high) / `agent_repeat_false_done`
+  (critical): fabricated completion pattern.
+- `agent_contract_abuse` (high): pushing past task-contract budget/scope.
+- High/critical alerts feed the existing closed-loop auto-revoke
+  (disabled by default). 19 tests passing.
+
 ## v0.2.1 — 2026-12-28
 
 Small operability update, preparing for the closed loop.

@@ -18,3 +18,8 @@ agent_token_velocity_window_seconds: 60
 auto_revoke_enabled: false
 scopr_base_url: http://127.0.0.1:8000
 scopr_admin_key_env: SCOPR_ADMIN_KEY
+
+# Agent Referee sabotage signals
+claim_conflict_threshold: 3
+false_done_threshold: 2
+contract_abuse_threshold: 3

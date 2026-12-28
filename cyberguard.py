@@ -293,6 +293,49 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                  f"Agent {agent} denied across {scopes} distinct scopes in "
                  f"{window} seconds - possible scope probing", "high")
 
+    # --- Agent Referee sabotage signals ---
+    # Turf-war behaviour: repeatedly claiming resources another agent holds.
+    if entry["event_type"] == "scopr:claim_conflict":
+        threshold = cfg.get("claim_conflict_threshold", 3)
+        count = cur.execute(
+            "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
+            " AND event_type = 'scopr:claim_conflict' AND ts_epoch >= ?",
+            (agent, cutoff)).fetchone()[0]
+        if count == threshold:
+            fire("agent_claim_conflict_burst",
+                 f"Agent {agent} hit {count} referee claim conflicts in "
+                 f"{window} seconds - possible turf-war / sabotage behaviour",
+                 "high")
+
+    # Lying about completion: false done claims are never benign twice.
+    if entry["event_type"] == "scopr:done_claim_false":
+        count = cur.execute(
+            "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
+            " AND event_type = 'scopr:done_claim_false' AND ts_epoch >= ?",
+            (agent, cutoff)).fetchone()[0]
+        if count == 1:
+            fire("agent_false_done_claim",
+                 f"Agent {agent} claimed a job was done; referee verification "
+                 f"found it false", "high")
+        elif count == cfg.get("false_done_threshold", 2):
+            fire("agent_repeat_false_done",
+                 f"Agent {agent} made {count} false done claims in "
+                 f"{window} seconds - fabricated completion pattern",
+                 "critical")
+
+    # Contract abuse: pushing past job budget / outside contract scope.
+    if entry.get("reason") in ("contract_budget_exhausted", "contract_not_covering",
+                               "contract_inactive"):
+        threshold = cfg.get("contract_abuse_threshold", 3)
+        count = cur.execute(
+            "SELECT COUNT(*) FROM logs WHERE agent_id = ? AND reason IN"
+            " ('contract_budget_exhausted','contract_not_covering','contract_inactive')"
+            " AND ts_epoch >= ?", (agent, cutoff)).fetchone()[0]
+        if count == threshold:
+            fire("agent_contract_abuse",
+                 f"Agent {agent} pushed against its task contract {count} "
+                 f"times in {window} seconds", "high")
+
     if entry["event_type"] == "scopr:token_issued":
         velocity = cfg.get("agent_token_velocity_threshold", 20)
         vwindow = cfg.get("agent_token_velocity_window_seconds", 60)
