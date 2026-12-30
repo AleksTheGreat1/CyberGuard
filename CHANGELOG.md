@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.0 — 2026-12-31
+
+Suite v3 alignment: CyberGuard joins the v3 line with Scopr and Demo.
+
+- New signals: `agent_duplicate_sessions`, `agent_claim_warning_burst`,
+  `agent_root_claim_grabs` (from Scopr v0.3.7–v0.3.9 verdicts).
+- 20 tests passing.
+
 ## v0.2.3 — 2026-12-29
 
 Agent Referee step 4: sabotage signals.

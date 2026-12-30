@@ -336,6 +336,26 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                  f"Agent {agent} pushed against its task contract {count} "
                  f"times in {window} seconds", "high")
 
+    # Suite v3 signals: duplicates, same-owner warnings, root-claim grabs.
+    for event, threshold_key, alert, severity, label in (
+        ("scopr:claim_duplicate", "duplicate_session_threshold",
+         "agent_duplicate_sessions", "medium", "duplicate sessions"),
+        ("scopr:claim_warning", "claim_warning_threshold",
+         "agent_claim_warning_burst", "medium", "same-owner claim warnings"),
+        ("scopr:claim_too_broad", "claim_too_broad_threshold",
+         "agent_root_claim_grabs", "high", "repo-root claim attempts"),
+    ):
+        if entry["event_type"] == event:
+            threshold = cfg.get(threshold_key, 3)
+            count = cur.execute(
+                "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
+                " AND event_type = ? AND ts_epoch >= ?",
+                (agent, event, cutoff)).fetchone()[0]
+            if count == threshold:
+                fire(alert,
+                     f"Agent {agent} hit {count} {label} in {window} seconds",
+                     severity)
+
     if entry["event_type"] == "scopr:token_issued":
         velocity = cfg.get("agent_token_velocity_threshold", 20)
         vwindow = cfg.get("agent_token_velocity_window_seconds", 60)

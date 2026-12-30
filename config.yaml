@@ -23,3 +23,8 @@ scopr_admin_key_env: SCOPR_ADMIN_KEY
 claim_conflict_threshold: 3
 false_done_threshold: 2
 contract_abuse_threshold: 3
+
+# Suite v3 signals
+duplicate_session_threshold: 3
+claim_warning_threshold: 5
+claim_too_broad_threshold: 3

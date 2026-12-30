@@ -48,6 +48,14 @@ class TestSabotageSignals(unittest.TestCase):
         self.assertIn("agent_false_done_claim", self.alerts())
         self.assertIn("agent_repeat_false_done", self.alerts())
 
+    def test_suite_v3_signals(self):
+        for i in range(3):
+            self.feed(event(30 + i, 30 + i, "claim_duplicate"))
+        for i in range(3):
+            self.feed(event(40 + i, 40 + i, "claim_too_broad"))
+        self.assertIn("agent_duplicate_sessions", self.alerts())
+        self.assertIn("agent_root_claim_grabs", self.alerts())
+
     def test_contract_abuse(self):
         for i in range(3):
             self.feed(event(20 + i, 20 + i, "token_rejected",
