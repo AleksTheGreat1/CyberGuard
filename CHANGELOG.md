@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.1 — 2026-12-31
+
+Adversarial hardening: log-poisoning crash fixes, IPv6 SSH detection,
+SSH log injection anchoring, alert dedupe, config validation,
+auto-revoke URL quoting. 20 tests passing.
+
 ## v0.3.0 — 2026-12-31
 
 Suite v3 alignment: CyberGuard joins the v3 line with Scopr and Demo.
