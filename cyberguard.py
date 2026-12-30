@@ -15,9 +15,10 @@ import time
 import sys
 import urllib.request
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 
 def now_epoch():
@@ -62,8 +63,8 @@ SYSLOG_RE = re.compile(
     r"^(?P<month>\w{3})\s+(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
     r"(?P<host>\S+)\s+(?P<proc>[^:]+):\s+(?P<msg>.*)$")
 FAILED_LOGIN_RE = re.compile(
-    r"Failed password for(?: invalid user)?\s+(?P<user>\S+) "
-    r"from (?P<ip>\d+\.\d+\.\d+\.\d+)")
+    r"^Failed password for(?: invalid user)?\s+(?P<user>\S+) "
+    r"from (?P<ip>[0-9A-Fa-f:.]+)")
 
 
 def parse_scopr_line(line):
@@ -80,18 +81,22 @@ def parse_scopr_line(line):
             datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
     except Exception:
         ts_epoch, ts = now_epoch(), iso_now()
-    details = rec.get("details") or {}
+    details = rec.get("details")
+    if not isinstance(details, dict):
+        details = {}
+    def _s(v):
+        return v if isinstance(v, str) else (None if v is None else str(v))
     return {
         "ts_epoch": ts_epoch, "ts_iso": ts,
-        "event_type": "scopr:" + str(rec["event_type"]),
+        "event_type": "scopr:" + str(rec["event_type"])[:128],
         "src_ip": None, "username": None,
-        "message": rec.get("description", ""),
-        "raw": line,
-        "event_id": rec.get("event_id"),
-        "agent_id": rec.get("agent_id"),
-        "outcome": rec.get("outcome"),
-        "scope": rec.get("scope"),
-        "reason": details.get("reason"),
+        "message": _s(rec.get("description", ""))[:2000],
+        "raw": line[:65536],
+        "event_id": _s(rec.get("event_id")),
+        "agent_id": _s(rec.get("agent_id")),
+        "outcome": _s(rec.get("outcome")),
+        "scope": _s(rec.get("scope")),
+        "reason": _s(details.get("reason")),
     }
 
 
@@ -169,12 +174,25 @@ def raise_alert(conn, alert_type, details, alerts_file=None,
     ts_epoch = now_epoch()
     ts_iso = iso_now()
     cur = conn.cursor()
+    # Dedupe: same alert type for same agent/IP within 60s fires once,
+    # so a burst (or replayed log) cannot spam alerts / revoke calls.
+    if agent_id or src_ip:
+        recent = cur.execute(
+            "SELECT COUNT(*) FROM alerts WHERE alert_type = ?"
+            " AND COALESCE(agent_id,'') = COALESCE(?,'')"
+            " AND COALESCE(src_ip,'') = COALESCE(?,'')"
+            " AND ts_epoch >= ?",
+            (alert_type, agent_id, src_ip, ts_epoch - 60)).fetchone()[0]
+        if recent:
+            return
     cur.execute(
         "INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details, severity,"
         " agent_id, src_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (ts_epoch, ts_iso, alert_type, details, severity, agent_id, src_ip))
     conn.commit()
-    text = f"[ALERT:{severity}] {ts_iso} {alert_type}: {details}"
+    clean = lambda v: str(v).replace("\r", " ").replace("\n", " ")
+    details = clean(details)
+    text = f"[ALERT:{severity}] {ts_iso} {clean(alert_type)}: {details}"
     print(text, flush=True)
     if alerts_file:
         with open(alerts_file, "a") as f:
@@ -232,7 +250,8 @@ def revoke_agent_via_scopr(agent_id, cfg):
     if not admin_key:
         return False
     req = urllib.request.Request(
-        f"{base}/agents/{agent_id}/revoke", data=b"", method="POST",
+        f"{base}/agents/{urllib.parse.quote(str(agent_id), safe='')}/revoke",
+        data=b"", method="POST",
         headers={"X-Admin-Key": admin_key})
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -384,6 +403,8 @@ def process_file(path, conn, cfg, follow=False):
                     time.sleep(0.5)
                     continue
                 break
+            if len(line) > 1048576:
+                continue  # oversized line: skip, never buffer unbounded input
             parsed = parse_line(line)
             if parsed and insert_log(conn, parsed) is not None:
                 detect_failed_login_threshold(
@@ -430,6 +451,8 @@ def summary(conn):
 def load_config(path):
     with open(path) as f:
         cfg = yaml.safe_load(f) or {}
+    if not isinstance(cfg, dict):
+        raise ValueError("config: top level must be a mapping")
     cfg.setdefault("db_file", "cyberguard.db")
     cfg.setdefault("log_files", ["logs/auth.log"])
     cfg.setdefault("failed_login_threshold", 5)
@@ -444,13 +467,19 @@ def load_config(path):
     for key in ("failed_login_threshold", "failed_login_window_seconds",
                 "agent_denial_threshold", "scope_probing_threshold",
                 "agent_window_seconds", "agent_token_velocity_threshold",
-                "agent_token_velocity_window_seconds"):
-        value = cfg[key]
-        if not isinstance(value, int) or value <= 0:
+                "agent_token_velocity_window_seconds",
+                "claim_conflict_threshold", "false_done_threshold",
+                "contract_abuse_threshold", "duplicate_session_threshold",
+                "claim_warning_threshold", "claim_too_broad_threshold"):
+        value = cfg.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or not (0 < value <= 1000000):
             raise ValueError(
                 f"config: {key} must be a positive integer, got {value!r}")
-    if not isinstance(cfg["log_files"], list) or not cfg["log_files"]:
-        raise ValueError("config: log_files must be a non-empty list")
+    if (not isinstance(cfg["log_files"], list) or not cfg["log_files"]
+            or not all(isinstance(x, str) and x for x in cfg["log_files"])):
+        raise ValueError("config: log_files must be a non-empty list of paths")
     return cfg
 
 
@@ -478,7 +507,13 @@ def main():
     except (OSError, ValueError) as e:
         print(f"CyberGuard: {e}", file=sys.stderr)
         sys.exit(2)
-    conn = init_db(cfg["db_file"])
+    try:
+        conn = init_db(cfg["db_file"])
+    except sqlite3.DatabaseError as e:
+        print(f"CyberGuard: database {cfg['db_file']} is corrupt or "
+              f"unreadable ({e}). Move it aside and restart to rebuild.",
+              file=sys.stderr)
+        sys.exit(2)
     if args.summary:
         print(summary(conn))
         return
