@@ -26,7 +26,7 @@ class TestClosedLoop(unittest.TestCase):
     def test_denial_burst_auto_revokes_once(self):
         resp = MagicMock(); resp.status = 200
         resp.__enter__ = MagicMock(return_value=resp); resp.__exit__ = MagicMock(return_value=False)
-        with patch("cyberguard.urllib.request.urlopen", return_value=resp) as mock:
+        with patch("cyberguard._open_no_redirect", return_value=resp) as mock:
             for i in range(4):
                 e = event(i)
                 if insert_log(self.conn, e) is not None:
@@ -39,7 +39,7 @@ class TestClosedLoop(unittest.TestCase):
         self.assertTrue(req.full_url.endswith("/agents/rogue_agent/revoke"))
     def test_disabled_by_default(self):
         cfg = dict(CFG, auto_revoke_enabled=False)
-        with patch("cyberguard.urllib.request.urlopen") as mock:
+        with patch("cyberguard._open_no_redirect") as mock:
             for i in range(3):
                 e = event(i)
                 if insert_log(self.conn, e) is not None:

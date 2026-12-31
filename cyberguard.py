@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
 
-__version__ = "0.3.0"
+__version__ = "0.3.2"
 
 
 def now_epoch():
@@ -81,6 +81,9 @@ def parse_scopr_line(line):
             datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
     except Exception:
         ts_epoch, ts = now_epoch(), iso_now()
+    if ts_epoch > now_epoch() + 300:
+        # Future-dated log lines must not poison detection windows.
+        ts_epoch = now_epoch()
     details = rec.get("details")
     if not isinstance(details, dict):
         details = {}
@@ -213,12 +216,13 @@ def detect_failed_login_threshold(conn, entry, threshold, window_seconds,
     cur = conn.cursor()
     cur.execute(
         "SELECT COUNT(*) FROM logs WHERE event_type = ? AND src_ip = ?"
-        " AND ts_epoch >= ?",
-        ("failed_login", entry["src_ip"], cutoff))
+        " AND ts_epoch >= ? AND ts_epoch <= ?",
+        ("failed_login", entry["src_ip"], cutoff, entry["ts_epoch"]))
     count = cur.fetchone()[0]
-    # Alert once, when the threshold is first crossed, not on every
-    # subsequent failure in the same burst.
-    if count == threshold:
+    # >= (not ==): poisoned/out-of-order timestamps must not jump the
+    # count past the threshold and suppress the alert forever.
+    # raise_alert dedupes repeats for 60s.
+    if count >= threshold:
         details = (f"{count} failed logins from {entry['src_ip']} "
                    f"in the last {window_seconds} seconds")
         raise_alert(conn, "multiple_failed_logins", details,
@@ -232,6 +236,16 @@ REVOKED_REASONS = {"agent_revoked", "token_version_obsolete"}
 
 # --- Closed loop: CyberGuard -> Scopr automatic revocation ---
 _auto_revoked_agents = set()
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects with the admin key attached."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_no_redirect(req, timeout=5):
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+
 
 def revoke_agent_via_scopr(agent_id, cfg):
     """POST to Scopr's admin revoke endpoint. Returns True on success.
@@ -254,7 +268,7 @@ def revoke_agent_via_scopr(agent_id, cfg):
         data=b"", method="POST",
         headers={"X-Admin-Key": admin_key})
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _open_no_redirect(req, timeout=5) as resp:
             ok = 200 <= resp.status < 300
     except Exception:
         return False
@@ -295,9 +309,9 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         threshold = cfg.get("agent_denial_threshold", 3)
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
-            " AND outcome = 'denied' AND ts_epoch >= ?",
-            (agent, cutoff)).fetchone()[0]
-        if count == threshold:
+            " AND outcome = 'denied' AND ts_epoch >= ? AND ts_epoch <= ?",
+            (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
+        if count >= threshold:
             fire("agent_denial_burst",
                  f"Agent {agent} denied {count} times in {window} seconds",
                  "high")
@@ -306,8 +320,9 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         scopes = cur.execute(
             "SELECT COUNT(DISTINCT scope) FROM logs WHERE agent_id = ?"
             " AND outcome = 'denied' AND scope IS NOT NULL"
-            " AND ts_epoch >= ?", (agent, cutoff)).fetchone()[0]
-        if scopes == probe_threshold:
+            " AND ts_epoch >= ? AND ts_epoch <= ?",
+            (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
+        if scopes >= probe_threshold:
             fire("agent_scope_probing",
                  f"Agent {agent} denied across {scopes} distinct scopes in "
                  f"{window} seconds - possible scope probing", "high")
@@ -318,9 +333,9 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         threshold = cfg.get("claim_conflict_threshold", 3)
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
-            " AND event_type = 'scopr:claim_conflict' AND ts_epoch >= ?",
-            (agent, cutoff)).fetchone()[0]
-        if count == threshold:
+            " AND event_type = 'scopr:claim_conflict' AND ts_epoch >= ? AND ts_epoch <= ?",
+            (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
+        if count >= threshold:
             fire("agent_claim_conflict_burst",
                  f"Agent {agent} hit {count} referee claim conflicts in "
                  f"{window} seconds - possible turf-war / sabotage behaviour",
@@ -330,27 +345,29 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
     if entry["event_type"] == "scopr:done_claim_false":
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
-            " AND event_type = 'scopr:done_claim_false' AND ts_epoch >= ?",
-            (agent, cutoff)).fetchone()[0]
-        if count == 1:
-            fire("agent_false_done_claim",
-                 f"Agent {agent} claimed a job was done; referee verification "
-                 f"found it false", "high")
-        elif count == cfg.get("false_done_threshold", 2):
+            " AND event_type = 'scopr:done_claim_false' AND ts_epoch >= ? AND ts_epoch <= ?",
+            (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
+        if count >= cfg.get("false_done_threshold", 2):
             fire("agent_repeat_false_done",
                  f"Agent {agent} made {count} false done claims in "
                  f"{window} seconds - fabricated completion pattern",
                  "critical")
+        elif count >= 1:
+            fire("agent_false_done_claim",
+                 f"Agent {agent} claimed a job was done; referee verification "
+                 f"found it false", "high")
 
     # Contract abuse: pushing past job budget / outside contract scope.
     if entry.get("reason") in ("contract_budget_exhausted", "contract_not_covering",
-                               "contract_inactive"):
+                               "contract_inactive", "contract_required"):
         threshold = cfg.get("contract_abuse_threshold", 3)
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ? AND reason IN"
-            " ('contract_budget_exhausted','contract_not_covering','contract_inactive')"
-            " AND ts_epoch >= ?", (agent, cutoff)).fetchone()[0]
-        if count == threshold:
+            " ('contract_budget_exhausted','contract_not_covering',"
+            "'contract_inactive','contract_required')"
+            " AND ts_epoch >= ? AND ts_epoch <= ?",
+            (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
+        if count >= threshold:
             fire("agent_contract_abuse",
                  f"Agent {agent} pushed against its task contract {count} "
                  f"times in {window} seconds", "high")
@@ -368,9 +385,9 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
             threshold = cfg.get(threshold_key, 3)
             count = cur.execute(
                 "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
-                " AND event_type = ? AND ts_epoch >= ?",
-                (agent, event, cutoff)).fetchone()[0]
-            if count == threshold:
+                " AND event_type = ? AND ts_epoch >= ? AND ts_epoch <= ?",
+                (agent, event, cutoff, entry["ts_epoch"])).fetchone()[0]
+            if count >= threshold:
                 fire(alert,
                      f"Agent {agent} hit {count} {label} in {window} seconds",
                      severity)
@@ -380,9 +397,10 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         vwindow = cfg.get("agent_token_velocity_window_seconds", 60)
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
-            " AND event_type = 'scopr:token_issued' AND ts_epoch >= ?",
-            (agent, entry["ts_epoch"] - vwindow)).fetchone()[0]
-        if count == velocity:
+            " AND event_type = 'scopr:token_issued' AND ts_epoch >= ?"
+            " AND ts_epoch <= ?",
+            (agent, entry["ts_epoch"] - vwindow, entry["ts_epoch"])).fetchone()[0]
+        if count >= velocity:
             fire("agent_token_velocity",
                  f"Agent {agent} minted {count} tokens in {vwindow} seconds",
                  "medium")
@@ -391,20 +409,34 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
 def process_file(path, conn, cfg, follow=False):
     alerts_file = cfg.get("alerts_file")
     alerts_json_file = cfg.get("alerts_json_file")
-    with open(path, "r") as fh:
+    fh = open(path, "r")
+    try:
+        inode = os.fstat(fh.fileno()).st_ino
         if follow:
             fh.seek(0, os.SEEK_END)
-        else:
-            fh.seek(0)
         while True:
-            line = fh.readline()
-            if not line:
-                if follow:
-                    time.sleep(0.5)
-                    continue
-                break
+            line = fh.readline(1048577)
             if len(line) > 1048576:
-                continue  # oversized line: skip, never buffer unbounded input
+                # Oversized line: discard the rest in bounded chunks,
+                # never buffer an unbounded line in memory.
+                while line and not line.endswith("\n"):
+                    line = fh.readline(65536)
+                continue
+            if not line:
+                if not follow:
+                    break
+                time.sleep(0.5)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                # Log rotation/truncation: reopen instead of silently
+                # following a dead inode forever.
+                if st.st_ino != inode or st.st_size < fh.tell():
+                    fh.close()
+                    fh = open(path, "r")
+                    inode = os.fstat(fh.fileno()).st_ino
+                continue
             parsed = parse_line(line)
             if parsed and insert_log(conn, parsed) is not None:
                 detect_failed_login_threshold(
@@ -415,6 +447,8 @@ def process_file(path, conn, cfg, follow=False):
                 detect_agent_anomalies(
                     conn, parsed, cfg, alerts_file=alerts_file,
                     alerts_json_file=alerts_json_file)
+    finally:
+        fh.close()
 
 
 def summary(conn):

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.2 — 2026-12-31
+
+Future-dated log poisoning (timestamps clamped, detection windows
+bounded, thresholds use >= so counts cannot jump past an alert),
+oversized log lines discarded in bounded chunks instead of buffered
+whole (40MiB peak -> 2MiB on a 20MiB line), follow mode survives log
+rotation/truncation, auto-revoke never follows redirects with the
+admin key, `contract_required` counted as contract abuse. Version
+string now matches the changelog.
+
 ## v0.3.1 — 2026-12-31
 
 Adversarial hardening: log-poisoning crash fixes, IPv6 SSH detection,
