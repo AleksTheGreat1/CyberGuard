@@ -1,4 +1,4 @@
-# CyberGuard Threat Model
+# Tripwr Threat Model
 
 ## Detects
 - SSH failed-login bursts
@@ -9,8 +9,8 @@
 ## Does not protect against
 - Tampered logs before ingestion (ship logs from a trusted source)
 - Attacks that stay under thresholds (tune thresholds per environment)
-- Compromise of the CyberGuard host or Scopr admin key it holds
+- Compromise of the Tripwr host or Scopr admin key it holds
 
 ## Assumptions
 Logs are authentic, clocks are roughly synchronised, and auto-revoke is
-enabled only where CyberGuard is trusted with the Scopr admin key.
+enabled only where Tripwr is trusted with the Scopr admin key.

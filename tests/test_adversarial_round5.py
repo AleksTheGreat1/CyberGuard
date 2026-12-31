@@ -8,7 +8,7 @@ import time
 import tracemalloc
 import unittest
 
-from cyberguard import detect_agent_anomalies, init_db, insert_log, parse_line, process_file
+from tripwr import detect_agent_anomalies, init_db, insert_log, parse_line, process_file
 
 CFG = {"alerts_file": None, "alerts_json_file": None,
        "agent_denial_threshold": 3, "scope_probing_threshold": 99,

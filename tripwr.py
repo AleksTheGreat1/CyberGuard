@@ -2,7 +2,7 @@
 # Licensed under the Business Source License 1.1. See LICENSE.
 # Commercial use requires a separate licence from the Licensor.
 
-# CyberGuard - Lightweight Python log analyzer and anomaly detector
+# Tripwr - Lightweight Python log analyzer and anomaly detector
 # v0.2.x: Scopr audit-telemetry ingestion and AI-agent behaviour detection.
 import hashlib
 import json
@@ -234,7 +234,7 @@ def detect_failed_login_threshold(conn, entry, threshold, window_seconds,
 REVOKED_REASONS = {"agent_revoked", "token_version_obsolete"}
 
 
-# --- Closed loop: CyberGuard -> Scopr automatic revocation ---
+# --- Closed loop: Tripwr -> Scopr automatic revocation ---
 _auto_revoked_agents = set()
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -293,7 +293,7 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                     alerts_json_file=alerts_json_file)
         if severity in ("high", "critical") and revoke_agent_via_scopr(agent, cfg):
             raise_alert(conn, "agent_auto_revoked",
-                        f"CyberGuard automatically revoked agent {agent} "
+                        f"Tripwr automatically revoked agent {agent} "
                         f"via Scopr after {alert_type}",
                         alerts_file=alerts_file, severity="critical",
                         agent_id=agent, alerts_json_file=alerts_json_file)
@@ -453,7 +453,7 @@ def process_file(path, conn, cfg, follow=False):
 
 def summary(conn):
     """Human-readable roll-up of stored events and alerts."""
-    lines = ["CyberGuard summary", "=" * 40]
+    lines = ["Tripwr summary", "=" * 40]
     total = conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
     lines.append(f"Events stored: {total}")
     for event_type, count in conn.execute(
@@ -487,7 +487,7 @@ def load_config(path):
         cfg = yaml.safe_load(f) or {}
     if not isinstance(cfg, dict):
         raise ValueError("config: top level must be a mapping")
-    cfg.setdefault("db_file", "cyberguard.db")
+    cfg.setdefault("db_file", "tripwr.db")
     cfg.setdefault("log_files", ["logs/auth.log"])
     cfg.setdefault("failed_login_threshold", 5)
     cfg.setdefault("failed_login_window_seconds", 60)
@@ -519,7 +519,7 @@ def load_config(path):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="CyberGuard, log-based anomaly detector "
+        description="Tripwr, log-based anomaly detector "
                     "(SSH + AI-agent telemetry)")
     parser.add_argument("--config", "-c", default="config.yaml",
                         help="Path to config.yaml")
@@ -533,18 +533,18 @@ def main():
                         help="Print version and exit")
     args = parser.parse_args()
     if args.version:
-        print(f"CyberGuard {__version__}")
+        print(f"Tripwr {__version__}")
         return
 
     try:
         cfg = load_config(args.config)
     except (OSError, ValueError) as e:
-        print(f"CyberGuard: {e}", file=sys.stderr)
+        print(f"Tripwr: {e}", file=sys.stderr)
         sys.exit(2)
     try:
         conn = init_db(cfg["db_file"])
     except sqlite3.DatabaseError as e:
-        print(f"CyberGuard: database {cfg['db_file']} is corrupt or "
+        print(f"Tripwr: database {cfg['db_file']} is corrupt or "
               f"unreadable ({e}). Move it aside and restart to rebuild.",
               file=sys.stderr)
         sys.exit(2)

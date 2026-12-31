@@ -4,7 +4,7 @@
 
 
 import unittest
-from cyberguard import parse_line
+from tripwr import parse_line
 
 class TestParse(unittest.TestCase):
     def test_failed_login_syslog(self):

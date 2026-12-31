@@ -11,13 +11,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: git archive --format=tar.gz -o cyberguard-${{ github.ref_name }}.tar.gz HEAD
-      - run: sha256sum cyberguard-${{ github.ref_name }}.tar.gz > SHA256SUMS.txt
+      - run: git archive --format=tar.gz -o tripwr-${{ github.ref_name }}.tar.gz HEAD
+      - run: sha256sum tripwr-${{ github.ref_name }}.tar.gz > SHA256SUMS.txt
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: cyberguard-${{ github.ref_name }}.tar.gz
+          subject-path: tripwr-${{ github.ref_name }}.tar.gz
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            cyberguard-${{ github.ref_name }}.tar.gz
+            tripwr-${{ github.ref_name }}.tar.gz
             SHA256SUMS.txt

@@ -18,7 +18,7 @@ auto-revoke URL quoting. 20 tests passing.
 
 ## v0.3.0 — 2026-12-31
 
-Suite v3 alignment: CyberGuard joins the v3 line with Scopr and Demo.
+Suite v3 alignment: Tripwr joins the v3 line with Scopr and Demo.
 
 - New signals: `agent_duplicate_sessions`, `agent_claim_warning_burst`,
   `agent_root_claim_grabs` (from Scopr v0.3.7–v0.3.9 verdicts).
@@ -48,7 +48,7 @@ Small operability update, preparing for the closed loop.
 
 ## v0.2.0 — 2026-12-28
 
-CyberGuard becomes the detection half of Markovski Systems.
+Tripwr becomes the detection half of Markovski Systems.
 
 - Ingests Scopr structured JSON audit telemetry alongside syslog/ISO logs.
 - New AI-agent detection rules: `agent_denial_burst`,

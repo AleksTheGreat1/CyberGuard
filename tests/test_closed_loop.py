@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Aleksandar Markovski (Markovski Systems)
 import json, os, tempfile, unittest
 from unittest.mock import patch, MagicMock
-import cyberguard
-from cyberguard import detect_agent_anomalies, init_db, insert_log, parse_line
+import tripwr
+from tripwr import detect_agent_anomalies, init_db, insert_log, parse_line
 
 CFG = {"agent_denial_threshold": 3, "scope_probing_threshold": 99,
        "agent_window_seconds": 300, "auto_revoke_enabled": True,
@@ -17,7 +17,7 @@ def event(n):
 
 class TestClosedLoop(unittest.TestCase):
     def setUp(self):
-        cyberguard._auto_revoked_agents.clear()
+        tripwr._auto_revoked_agents.clear()
         self.tmp = tempfile.TemporaryDirectory()
         self.conn = init_db(os.path.join(self.tmp.name, "t.db"))
         os.environ["SCOPR_ADMIN_KEY"] = "test-admin-key"
@@ -26,7 +26,7 @@ class TestClosedLoop(unittest.TestCase):
     def test_denial_burst_auto_revokes_once(self):
         resp = MagicMock(); resp.status = 200
         resp.__enter__ = MagicMock(return_value=resp); resp.__exit__ = MagicMock(return_value=False)
-        with patch("cyberguard._open_no_redirect", return_value=resp) as mock:
+        with patch("tripwr._open_no_redirect", return_value=resp) as mock:
             for i in range(4):
                 e = event(i)
                 if insert_log(self.conn, e) is not None:
@@ -39,7 +39,7 @@ class TestClosedLoop(unittest.TestCase):
         self.assertTrue(req.full_url.endswith("/agents/rogue_agent/revoke"))
     def test_disabled_by_default(self):
         cfg = dict(CFG, auto_revoke_enabled=False)
-        with patch("cyberguard._open_no_redirect") as mock:
+        with patch("tripwr._open_no_redirect") as mock:
             for i in range(3):
                 e = event(i)
                 if insert_log(self.conn, e) is not None:

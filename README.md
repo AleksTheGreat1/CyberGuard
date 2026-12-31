@@ -1,8 +1,8 @@
-# CyberGuard — Python Threat Detection Prototype
+# Tripwr — Python Threat Detection Prototype
 
-[![tests](https://github.com/markovskisystems/CyberGuard/actions/workflows/tests.yml/badge.svg)](https://github.com/markovskisystems/CyberGuard/actions/workflows/tests.yml)
+[![tests](https://github.com/markovskisystems/Tripwr/actions/workflows/tests.yml/badge.svg)](https://github.com/markovskisystems/Tripwr/actions/workflows/tests.yml)
 
-CyberGuard is a lightweight, self-hosted Python prototype for detecting
+Tripwr is a lightweight, self-hosted Python prototype for detecting
 intrusion-like events in system logs **and anomalous AI-agent behaviour**.
 It parses syslog-style and ISO-timestamp log lines plus
 [Scopr](https://github.com/markovskisystems/scopr) structured JSON audit
@@ -13,7 +13,7 @@ was never granted.
 
 It is the detection layer of the **Agent Referee**
 ([Markovski Systems](https://github.com/markovskisystems)): Scopr registers
-what each agent may do, CyberGuard watches what agents actually do — and
+what each agent may do, Tripwr watches what agents actually do — and
 revokes rogues automatically. *Authorize. Observe. Detect. Prove.*
 
 It is a portfolio project demonstrating Python, Linux scripting, SQL, log
@@ -22,7 +22,7 @@ services.
 
 ## Agent Referee sabotage signals (v0.2.3)
 
-CyberGuard watches for agents fighting the referee: claim-conflict bursts
+Tripwr watches for agents fighting the referee: claim-conflict bursts
 (turf wars), false "done" claims (fabricated completion), and contract
 abuse. High/critical alerts can auto-revoke the rogue via Scopr
 (disabled by default).
@@ -56,7 +56,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 
 # Process the bundled sample log once:
-python cyberguard.py --config config.yaml --run-once
+python tripwr.py --config config.yaml --run-once
 ```
 
 Expected output — the sample logs contain five failed logins from one IP,
@@ -75,7 +75,7 @@ Running it again produces no duplicate events or alerts.
 ## Summary report
 
 ```bash
-python cyberguard.py --config config.yaml --summary
+python tripwr.py --config config.yaml --summary
 ```
 
 Prints stored-event counts, alerts by severity and type, most-denied
@@ -86,7 +86,7 @@ agents, and top failed-login sources.
 In one terminal, follow the log:
 
 ```bash
-python cyberguard.py --config config.yaml --tail
+python tripwr.py --config config.yaml --tail
 ```
 
 In another, simulate a brute-force attempt (eight failed logins):
@@ -95,7 +95,7 @@ In another, simulate a brute-force attempt (eight failed logins):
 bash scripts/log_feed.sh
 ```
 
-CyberGuard raises a single alert as the threshold is crossed.
+Tripwr raises a single alert as the threshold is crossed.
 
 ## Configuration
 
@@ -103,7 +103,7 @@ CyberGuard raises a single alert as the threshold is crossed.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `db_file` | `cyberguard.db` | SQLite database path |
+| `db_file` | `tripwr.db` | SQLite database path |
 | `log_files` | `logs/auth.log` | Log files to process |
 | `failed_login_threshold` | `5` | Failed logins that trigger an alert |
 | `failed_login_window_seconds` | `60` | Correlation window |
@@ -128,7 +128,7 @@ token-velocity rules, idempotent ingestion, and end-to-end sample runs.
 ## Project layout
 
 ```text
-cyberguard.py        Main application: CLI, parsing, detection
+tripwr.py        Main application: CLI, parsing, detection
 config.yaml          Thresholds and file locations
 logs/auth.log        Sample SSH log (brute-force burst + a normal login)
 logs/scopr_audit.log Sample Scopr audit telemetry (scope probing + revocation)
@@ -156,7 +156,7 @@ Future versions are licensed under the Business Source License 1.1. See LICENSE.
 
 ## Closed loop: automatic revocation (v0.2.2)
 
-CyberGuard can automatically revoke a rogue agent in Scopr when a
+Tripwr can automatically revoke a rogue agent in Scopr when a
 high/critical agent alert fires (denial burst, scope probing, revoked
 credential reuse). Enable in `config.yaml`:
 

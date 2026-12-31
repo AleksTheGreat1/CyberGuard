@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 Please report security issues privately to Aleksandar Markovski via GitHub
 security advisories on this repository, or by email to
-alex.markovski1@outlook.com with subject "SECURITY: CyberGuard".
+alex.markovski1@outlook.com with subject "SECURITY: Tripwr".
 Do not open a public issue for an unpatched vulnerability.
 
 ## What to include

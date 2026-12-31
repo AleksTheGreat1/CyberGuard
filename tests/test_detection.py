@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 
-from cyberguard import (
+from tripwr import (
     detect_failed_login_threshold,
     init_db,
     insert_log,

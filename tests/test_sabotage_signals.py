@@ -1,12 +1,12 @@
 # Copyright (c) 2026 Aleksandar Markovski (Markovski Systems)
 # Licensed under the Business Source License 1.1. See LICENSE.
-"""Agent Referee step 4: sabotage signals in CyberGuard."""
+"""Agent Referee step 4: sabotage signals in Tripwr."""
 import json
 import os
 import tempfile
 import unittest
 
-from cyberguard import detect_agent_anomalies, init_db, insert_log, parse_line
+from tripwr import detect_agent_anomalies, init_db, insert_log, parse_line
 
 CFG = {"agent_window_seconds": 300, "claim_conflict_threshold": 3,
        "false_done_threshold": 2, "contract_abuse_threshold": 3}
