@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — Suite v4 stage 2 (local, pending approval)
+## Suite v4.0 — 2027-01-01
 
 Signed audit stream verification: with SCOPR_AUDIT_SIGNING_KEY set, forged
 or unsigned Scopr lines are quarantined (alert, never auto-revoke, no
