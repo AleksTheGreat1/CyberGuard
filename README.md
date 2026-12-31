@@ -20,12 +20,13 @@ It is a portfolio project demonstrating Python, Linux scripting, SQL, log
 parsing, and security automation. It runs entirely locally with no external
 services.
 
-## Agent Referee sabotage signals (v0.2.3)
+## Agent Referee sabotage signals (v0.3.2)
 
 Tripwr watches for agents fighting the referee: claim-conflict bursts
 (turf wars), false "done" claims (fabricated completion), and contract
-abuse. High/critical alerts can auto-revoke the rogue via Scopr
-(disabled by default).
+abuse, duplicate sessions, claim-warning bursts, and root-claim grabs.
+High/critical alerts can auto-revoke the rogue via Scopr
+(disabled by default). 23 tests.
 
 ## What it does
 
