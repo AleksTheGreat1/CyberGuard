@@ -5,6 +5,7 @@
 # Tripwr - Lightweight Python log analyzer and anomaly detector
 # v0.2.x: Scopr audit-telemetry ingestion and AI-agent behaviour detection.
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -67,14 +68,57 @@ FAILED_LOGIN_RE = re.compile(
     r"from (?P<ip>[0-9A-Fa-f:.]+)")
 
 
-def parse_scopr_line(line):
-    """Parse a Scopr structured JSON audit line (v0.3.0 telemetry)."""
+def _audit_signing_key(cfg):
+    env = (cfg or {}).get("audit_signing_key_env", "SCOPR_AUDIT_SIGNING_KEY")
+    if not isinstance(env, str) or not env:
+        return None
+    return os.environ.get(env) or None
+
+
+def _verify_audit_signature(rec, key):
+    sig = rec.get("sig")
+    if rec.get("sig_alg") != "hmac-sha256" or not isinstance(sig, str):
+        return False
+    unsigned = {k: v for k, v in rec.items() if k not in ("sig", "sig_alg")}
+    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False).encode("utf-8")
+    expected = hmac.new(key.encode("utf-8"), canonical,
+                        hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def parse_scopr_line(line, cfg=None):
+    """Parse a Scopr structured JSON audit line (v0.3.0 telemetry).
+
+    Signed audit stream (Suite v4): when a signing key is configured
+    (env named by cfg audit_signing_key_env, default
+    SCOPR_AUDIT_SIGNING_KEY), forged or unsigned lines are quarantined as
+    scopr:audit_signature_invalid — they alert but can never trigger
+    detection rules or auto-revocation. No key configured = unsigned
+    stream accepted (backward compatible, log file must be trusted).
+    """
     try:
         rec = json.loads(line)
     except (ValueError, TypeError):
         return None
     if not isinstance(rec, dict) or "event_type" not in rec or "agent_id" not in rec:
         return None
+    key = _audit_signing_key(cfg)
+    if key and not _verify_audit_signature(rec, key):
+        agent = rec.get("agent_id")
+        return {
+            "ts_epoch": now_epoch(), "ts_iso": iso_now(),
+            "event_type": "scopr:audit_signature_invalid",
+            "src_ip": None, "username": None,
+            "message": "Forged or unsigned Scopr audit line quarantined",
+            "raw": line[:65536],
+            # Hash of the raw line, never the claimed event_id: a forged
+            # line must not poison dedupe for the genuine event.
+            "event_id": hashlib.sha256(line.encode()).hexdigest(),
+            "agent_id": agent if isinstance(agent, str) else "unknown",
+            "outcome": "denied", "scope": None,
+            "reason": "audit_signature_invalid",
+        }
     ts = rec.get("timestamp", "")
     try:
         ts_epoch = int(
@@ -103,10 +147,10 @@ def parse_scopr_line(line):
     }
 
 
-def parse_line(line):
+def parse_line(line, cfg=None):
     line = line.strip()
     if line.startswith("{"):
-        parsed = parse_scopr_line(line)
+        parsed = parse_scopr_line(line, cfg)
         if parsed:
             return parsed
     # try ISO log style: "2025-09-11T16:51:00Z,INFO,Message"
@@ -298,6 +342,35 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                         alerts_file=alerts_file, severity="critical",
                         agent_id=agent, alerts_json_file=alerts_json_file)
 
+    # Quarantined forged/unsigned audit lines: alert, never auto-revoke
+    # (the claimed agent_id is attacker-controlled).
+    if entry["event_type"] == "scopr:audit_signature_invalid":
+        raise_alert(conn, "audit_signature_invalid",
+                    "Forged or unsigned Scopr audit line quarantined; "
+                    "not acted on", alerts_file=alerts_file,
+                    severity="high", agent_id=agent,
+                    alerts_json_file=alerts_json_file)
+        return
+
+    # Rate-limit flood signal from Scopr. Alert only, never auto-revoke:
+    # rate_limited events can name an agent the caller never authenticated
+    # as, so revoking on them would let an attacker kill a victim agent.
+    if entry["event_type"] == "scopr:rate_limited":
+        threshold = cfg.get("rate_limit_threshold", 3)
+        count = cur.execute(
+            "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
+            " AND event_type = 'scopr:rate_limited' AND ts_epoch >= ?"
+            " AND ts_epoch <= ?",
+            (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
+        if count >= threshold:
+            raise_alert(conn, "agent_rate_limit_flood",
+                        f"Agent {agent} hit Scopr rate limits {count} times "
+                        f"in {window} seconds - possible flood / credential "
+                        f"guessing", alerts_file=alerts_file,
+                        severity="high", agent_id=agent,
+                        alerts_json_file=alerts_json_file)
+        return
+
     # Revoked / obsolete credentials presented again: immediate, critical.
     if entry.get("reason") in REVOKED_REASONS:
         fire("revoked_agent_activity",
@@ -437,7 +510,7 @@ def process_file(path, conn, cfg, follow=False):
                     fh = open(path, "r")
                     inode = os.fstat(fh.fileno()).st_ino
                 continue
-            parsed = parse_line(line)
+            parsed = parse_line(line, cfg)
             if parsed and insert_log(conn, parsed) is not None:
                 detect_failed_login_threshold(
                     conn, parsed, cfg.get("failed_login_threshold", 5),
@@ -498,19 +571,25 @@ def load_config(path):
     cfg.setdefault("agent_window_seconds", 300)
     cfg.setdefault("agent_token_velocity_threshold", 20)
     cfg.setdefault("agent_token_velocity_window_seconds", 60)
+    cfg.setdefault("rate_limit_threshold", 3)
+    cfg.setdefault("audit_signing_key_env", "SCOPR_AUDIT_SIGNING_KEY")
     for key in ("failed_login_threshold", "failed_login_window_seconds",
                 "agent_denial_threshold", "scope_probing_threshold",
                 "agent_window_seconds", "agent_token_velocity_threshold",
                 "agent_token_velocity_window_seconds",
                 "claim_conflict_threshold", "false_done_threshold",
                 "contract_abuse_threshold", "duplicate_session_threshold",
-                "claim_warning_threshold", "claim_too_broad_threshold"):
+                "claim_warning_threshold", "claim_too_broad_threshold",
+                "rate_limit_threshold"):
         value = cfg.get(key)
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, int) or not (0 < value <= 1000000):
             raise ValueError(
                 f"config: {key} must be a positive integer, got {value!r}")
+    if not isinstance(cfg.get("audit_signing_key_env"), str) \
+            or not cfg["audit_signing_key_env"]:
+        raise ValueError("config: audit_signing_key_env must be a non-empty string")
     if (not isinstance(cfg["log_files"], list) or not cfg["log_files"]
             or not all(isinstance(x, str) and x for x in cfg["log_files"])):
         raise ValueError("config: log_files must be a non-empty list of paths")

@@ -170,3 +170,14 @@ scopr_admin_key_env: SCOPR_ADMIN_KEY
 The admin key is read from the environment and never logged. Revocation
 happens once per agent and raises a critical `agent_auto_revoked` alert.
 Disabled by default.
+
+
+## Signed audit stream + flood signal (Suite v4)
+
+Set `SCOPR_AUDIT_SIGNING_KEY` to the same value as Scopr and Tripwr verifies
+the HMAC-SHA256 signature on every Scopr audit line. Forged or unsigned lines
+are quarantined: they raise `audit_signature_invalid` and can never trigger
+detection rules or auto-revocation. Without the key, the unsigned stream is
+accepted as before — only do that where the log file itself is trusted.
+Scopr `rate_limited` events feed `agent_rate_limit_flood` (alert only, never
+auto-revoke: the named agent may never have authenticated).

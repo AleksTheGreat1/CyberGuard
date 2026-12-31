@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Suite v4 stage 2 (local, pending approval)
+
+Signed audit stream verification: with SCOPR_AUDIT_SIGNING_KEY set, forged
+or unsigned Scopr lines are quarantined (alert, never auto-revoke, no
+event_id dedupe poisoning). No key = unsigned stream accepted as before.
+New agent_rate_limit_flood signal from Scopr rate_limited events (alert
+only, never auto-revoke — the named agent may be unauthenticated).
+PyYAML upper bound. 30 tests.
+
 ## v0.3.2 — 2026-12-31
 
 Future-dated log poisoning (timestamps clamped, detection windows

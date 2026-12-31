@@ -28,3 +28,9 @@ contract_abuse_threshold: 3
 duplicate_session_threshold: 3
 claim_warning_threshold: 5
 claim_too_broad_threshold: 3
+
+# Suite v4: signed audit stream + flood signal.
+# Set SCOPR_AUDIT_SIGNING_KEY (same value in Scopr) to reject forged or
+# unsigned audit lines. Unset = unsigned stream accepted (trusted log only).
+audit_signing_key_env: SCOPR_AUDIT_SIGNING_KEY
+rate_limit_threshold: 3
