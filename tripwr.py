@@ -36,12 +36,55 @@ def _ensure_column(conn, table, column, ddl):
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
+# Embedded copy of sql/init.sql: pip installs ship tripwr.py as a bare
+# module, so the sql/ directory is not present next to it. Keep the two
+# in sync; the file wins when running from a clone.
+_EMBEDDED_SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_epoch INTEGER NOT NULL,
+    ts_iso TEXT NOT NULL,
+    event_type TEXT,
+    src_ip TEXT,
+    username TEXT,
+    message TEXT,
+    raw TEXT,
+    event_id TEXT,
+    agent_id TEXT,
+    outcome TEXT,
+    scope TEXT,
+    reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_logs_event_ts ON logs(event_type, ts_epoch);
+CREATE INDEX IF NOT EXISTS idx_logs_ip_ts ON logs(src_ip, ts_epoch);
+-- event_id/agent indexes are created by init_db() after migration
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_epoch INTEGER NOT NULL,
+    ts_iso TEXT NOT NULL,
+    alert_type TEXT,
+    details TEXT,
+    severity TEXT NOT NULL DEFAULT 'medium',
+    agent_id TEXT,
+    src_ip TEXT
+);
+"""
+
+
 def init_db(db_file):
     conn = sqlite3.connect(db_file, timeout=10)
     cur = conn.cursor()
     schema_path = os.path.join(os.path.dirname(__file__), "sql", "init.sql")
-    with open(schema_path) as f:
-        cur.executescript(f.read())
+    try:
+        with open(schema_path) as f:
+            schema = f.read()
+    except OSError:
+        schema = _EMBEDDED_SCHEMA
+    cur.executescript(schema)
     # Migrate pre-v0.2 databases in place.
     for col, ddl in [("event_id", "TEXT"), ("agent_id", "TEXT"),
                      ("outcome", "TEXT"), ("scope", "TEXT"), ("reason", "TEXT"),

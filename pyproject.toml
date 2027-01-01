@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripwr"
+version = "0.3.2"
+description = "Detection layer of the Agent Referee: log-based anomaly detection for SSH and AI-agent telemetry, with optional auto-revoke via Scopr"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Business Source License 1.1" }
+authors = [{ name = "Aleksandar Markovski" }]
+keywords = ["ai-agents", "anomaly-detection", "log-analysis", "agent-security"]
+dependencies = [
+    "PyYAML>=6.0,<7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0,<10.0.0",
+]
+
+[project.scripts]
+tripwr = "tripwr:main"
+
+[project.urls]
+Homepage = "https://markovskisystems.github.io/"
+Repository = "https://github.com/markovskisystems/tripwr"
+
+# Single-module distribution: tripwr.py is the whole product. The SQL
+# schema is embedded as a fallback in init_db() because sql/init.sql
+# cannot ship as package data alongside a bare module.
+[tool.setuptools]
+py-modules = ["tripwr"]

@@ -1,0 +1,2 @@
+include README.md LICENSE NOTICE.md config.yaml
+recursive-include sql *.sql

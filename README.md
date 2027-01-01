@@ -51,6 +51,24 @@ High/critical alerts can auto-revoke the rogue via Scopr
 
 ## Quick start
 
+Install from GitHub (not on PyPI yet — that needs a PyPI account and a
+release step, planned as a future step):
+
+```bash
+pip install git+https://github.com/markovskisystems/tripwr.git
+tripwr --help
+```
+
+Tripwr reads a `config.yaml` in the working directory (see
+[Configuration](#configuration) below; a commented sample ships in the
+repo). The full Agent Referee tour — Scopr claims, a 409 `stop_and_ask`
+turf-war stop, probe-verified done-claims, Witnesr evidence packs — is
+`scopr quickstart`; see the
+[Scopr quickstart](https://github.com/markovskisystems/scopr/blob/main/QUICKSTART.md).
+Tripwr is the optional detection layer on top of Scopr's audit log.
+
+From a clone, with the bundled sample log:
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
