@@ -6,6 +6,11 @@
 - Scopr agent denial bursts, scope probing, revoked-credential reuse,
   token-minting velocity, claim conflicts, false done claims,
   contract abuse, duplicate/root claim grabs, rate-limit floods
+- Witnesr evidence-integrity failures (chain verification failure,
+  chain break, anchor mismatch/rollback, key-rotation failure):
+  alert always; auto-revoke only when the event signature verifies
+  and the event authenticated the named agent as implicated, so an
+  unauthenticated event naming a victim cannot frame them
 - With auto-revoke enabled: automatically revokes rogue agents via Scopr
 
 ## Does not protect against
@@ -20,7 +25,10 @@
   per week per agent) remains invisible. Audit events carry no owner
   or source IP, so cross-agent correlation is time+reason only and
   never auto-revokes
-- Compromise of the Tripwr host or Scopr admin key it holds
+- Compromise of the Tripwr host or Scopr admin key it holds. The
+  audit-stream HMAC key is shared by Scopr/Witnesr emitters, so any
+  holder can forge another emitter's events; per-emitter asymmetric
+  signatures (e.g. pinned Witnesr Ed25519 key) are not built yet
 - A hostile config file: `scopr_base_url` may legitimately point at
   localhost/private addresses, so Tripwr validates its shape (no
   userinfo, query, fragment, whitespace or bad port; redirects are

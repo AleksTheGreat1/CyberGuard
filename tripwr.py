@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS logs (
     scope TEXT,
     reason TEXT,
     authenticated INTEGER,
+    source TEXT,
+    source_authenticated INTEGER,
     detected INTEGER NOT NULL DEFAULT 1,
     detected_epoch INTEGER
 );
@@ -107,6 +109,12 @@ def init_db(db_file):
     for col, ddl in [("event_id", "TEXT"), ("agent_id", "TEXT"),
                      ("outcome", "TEXT"), ("scope", "TEXT"), ("reason", "TEXT"),
                      ("authenticated", "INTEGER"),
+                     # Witnesr signals: which emitter claimed the event
+                     # and whether its signature verified, persisted so
+                     # crash-recovery detection applies the same
+                     # alert-only vs auto-revoke gate as live ingest.
+                     ("source", "TEXT"),
+                     ("source_authenticated", "INTEGER"),
                      # Pre-existing rows default to detected=1: they were
                      # processed by the old code (or are history); only
                      # rows inserted from now on start undetected, so a
@@ -273,13 +281,15 @@ def _s(v, limit=128):
     return v
 
 
-def _parse_ts(ts):
+def _parse_ts(ts, clamp_future=True):
     """ISO timestamp -> epoch, or None if unparseable.
 
     Naive timestamps are read as UTC (not host-local time, which
     would shift events by the host's offset and could push a fresh
     burst outside the stale-event guard). Future dates clamp to now
-    so they cannot poison detection windows."""
+    so they cannot poison detection windows (clamp_future=False
+    returns the raw epoch for callers that must reject future-dated
+    events instead of treating them as fresh)."""
     if not isinstance(ts, str) or ":" not in ts:
         # Date-only stamps (midnight) are not event times; treating
         # one as an event time misplaces the event by up to a day.
@@ -297,6 +307,8 @@ def _parse_ts(ts):
         epoch = int(dt.timestamp())
     except (OverflowError, OSError, ValueError):
         return None
+    if not clamp_future:
+        return epoch
     return min(epoch, now_epoch() + 300) if epoch <= now_epoch() + 300 \
         else now_epoch()
 
@@ -384,16 +396,69 @@ def _event_token(v):
     return token
 
 
-def parse_scopr_line(line, cfg=None):
-    """Parse a Scopr structured JSON audit line (v0.3.0 telemetry).
+# --- Witnesr evidence-integrity signals ---
+# Canonical event_type tokens Witnesr (or Scopr relaying a Witnesr
+# verdict) may emit, mapped to (severity, operator label). A single
+# event alerts immediately: a broken evidence chain is not a
+# threshold pattern. Aliases are accepted so an emitter spelling
+# variant cannot slip past detection; emitters should use the
+# canonical names (documented in README).
+WITNESR_EVENTS = {
+    "witnesr_chain_verification_failed":
+        ("critical", "evidence chain verification failed"),
+    "witnesr_chain_break":
+        ("critical", "evidence chain break detected"),
+    "witnesr_anchor_mismatch":
+        ("critical", "evidence anchor mismatch"),
+    "witnesr_anchor_rollback":
+        ("critical", "evidence anchor rollback detected"),
+    "witnesr_key_rotation_failed":
+        ("high", "Witnesr key rotation failed"),
+}
+_WITNESR_ALIASES = {
+    "witnesr_chain_verification_failure":
+        "witnesr_chain_verification_failed",
+    "witnesr_chain_verify_failed": "witnesr_chain_verification_failed",
+    "witnesr_chain_broken": "witnesr_chain_break",
+    "witnesr_anchor_rollback_detected": "witnesr_anchor_rollback",
+    "witnesr_rollback_detected": "witnesr_anchor_rollback",
+    "witnesr_rotation_failure": "witnesr_key_rotation_failed",
+    "witnesr_rotation_failed": "witnesr_key_rotation_failed",
+    "witnesr_key_rotation_failure": "witnesr_key_rotation_failed",
+}
+# Optional details fields copied (bounded, sanitised) into the stored
+# message so alerts and crash-recovery keep the ledger coordinates.
+_WITNESR_CONTEXT_FIELDS = (
+    "ledger_id", "chain_id", "entry_id", "entry_seq",
+    "expected_tip_hash", "observed_tip_hash", "anchor_tip_hash",
+    "key_id")
 
-    Signed audit stream (Suite v4): when a signing key is configured
-    (env named by cfg audit_signing_key_env, default
-    SCOPR_AUDIT_SIGNING_KEY), forged or unsigned lines are quarantined as
-    scopr:audit_signature_invalid — they alert but can never trigger
-    detection rules or auto-revocation. No key configured = unsigned
-    stream accepted (backward compatible, log file must be trusted).
-    """
+
+def _canonical_witnesr_token(v, source_is_witnesr=False):
+    """Canonical Witnesr token for an event_type, or None.
+
+    Accepts "witnesr_chain_break", "witnesr:chain_break" and (only
+    when the line declares source=witnesr) a bare "chain_break".
+    A bare token without the Witnesr source is not claimed: it may
+    be some other emitter's vocabulary."""
+    if not isinstance(v, str):
+        return None
+    text = v.strip().lower()
+    prefixed = text.startswith("witnesr:")
+    if prefixed:
+        text = text[len("witnesr:"):]
+    token = _norm_token(text)
+    if not token:
+        return None
+    if not token.startswith("witnesr_"):
+        if not (prefixed or source_is_witnesr):
+            return None
+        token = "witnesr_" + token
+    token = _WITNESR_ALIASES.get(token, token)
+    return token if token in WITNESR_EVENTS else None
+
+
+def _load_json_rec(line):
     def _no_dupes(pairs):
         # Duplicate keys: json.loads keeps the last, other consumers
         # may keep the first. Ambiguous lines are dropped, never
@@ -415,37 +480,182 @@ def parse_scopr_line(line, cfg=None):
         # Deeply nested JSON raises RecursionError, not ValueError:
         # one crafted line must not kill the detector.
         return None
-    if not isinstance(rec, dict) \
-            or not isinstance(rec.get("event_type"), str) \
-            or not isinstance(rec.get("agent_id"), str):
-        return None
-    key = _audit_signing_key(cfg)
-    if key is not None and (not key
-                            or not _verify_audit_signature(rec, key)):
-        return {
-            "ts_epoch": now_epoch(), "ts_iso": iso_now(),
-            "event_type": "scopr:audit_signature_invalid",
-            "src_ip": None, "username": None,
-            "message": "Forged or unsigned Scopr audit line quarantined",
-            "raw": _sanitize(line, keep_newline=True)[:8192],
-            # Hash of the raw line, never the claimed event_id: a forged
-            # line must not poison dedupe for the genuine event.
-            "event_id": hashlib.sha256(
-                line.encode("utf-8", "replace")).hexdigest(),
-            "agent_id": _s(rec.get("agent_id")) or "unknown",
-            "outcome": "denied", "scope": None,
-            "reason": "audit_signature_invalid",
-        }
+    return rec if isinstance(rec, dict) else None
+
+
+def _line_hash(line):
+    return hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()
+
+
+def _quarantine_entry(line, rec, source, kind):
+    """Forged/unsigned (kind=audit_signature_invalid) or structurally
+    malformed Witnesr line: stored and alerted, never acted on. The
+    claimed event_id is never trusted here -- a forged line must not
+    poison dedupe for the genuine event -- so the raw-line hash is
+    the event_id. Witnesr rows carry outcome=None so a claimed agent
+    is never counted as denied/credential-guessing."""
+    claimed = rec.get("agent_id")
+    if source == "witnesr":
+        agent_id = _s(claimed) if isinstance(claimed, str) else None
+        event_id = "witnesr:" + _line_hash(line)
+        outcome = None
+        label = "Witnesr"
+    else:
+        agent_id = _s(claimed) or "unknown"
+        event_id = _line_hash(line)
+        outcome = "denied"
+        label = "Scopr"
+    if kind == "malformed_event":
+        message = f"Malformed {label} event quarantined"
+    else:
+        message = f"Forged or unsigned {label} audit line quarantined"
+    return {
+        "ts_epoch": now_epoch(), "ts_iso": iso_now(),
+        "event_type": f"{source}:{kind}",
+        "src_ip": None, "username": None,
+        "message": message,
+        "raw": _sanitize(line, keep_newline=True)[:8192],
+        "event_id": event_id,
+        "agent_id": agent_id,
+        "outcome": outcome, "scope": None,
+        "reason": kind,
+        "authenticated": False,
+        "source": source, "source_authenticated": False,
+    }
+
+
+def _event_ts(rec):
     ts_epoch = _parse_ts(rec.get("timestamp"))
     if ts_epoch is None:
         # Unparseable/missing timestamp: fail closed. Treating it as
         # "now" (the old behaviour) made a replayed historic log with
         # a mangled timestamp look fresh and auto-revoke agents.
-        # Epoch 0 still alerts relative to its peers, but the
-        # stale-event guard blocks revocation.
-        ts_epoch, ts_iso = 0, "1970-01-01T00:00:00+00:00"
+        # Epoch 0 still alerts, but the stale-event guard blocks
+        # revocation.
+        return 0, "1970-01-01T00:00:00+00:00"
+    return ts_epoch, _s(rec.get("timestamp"), 64)
+
+
+def _parse_witnesr_rec(line, rec, cfg, token):
+    """Parse a Witnesr evidence-integrity event (see README for the
+    wire format). Framing rules, stricter than Scopr telemetry:
+
+    - Alert always (single event, no threshold).
+    - Auto-revoke is possible only when BOTH hold: the line's HMAC
+      signature verified against the configured audit signing key
+      (source_authenticated; an unsigned stream is never trusted
+      enough to revoke, even from a trusted log file), AND the
+      signed event asserts an authenticated_agent_id identical to
+      the named agent_id (the emitter authenticated that agent as
+      the implicated actor; a merely named agent is a possible
+      victim and is never revoked).
+    - With a signing key configured, forged/unsigned lines are
+      quarantined exactly like forged Scopr lines.
+    """
+    key = _audit_signing_key(cfg)
+    source_authenticated = False
+    if key is not None:
+        if not key or not _verify_audit_signature(rec, key):
+            return _quarantine_entry(line, rec, "witnesr",
+                                     "audit_signature_invalid")
+        source_authenticated = True
+    # Structural validation (after signature check: fields of a
+    # forged line are never interpreted). Unknown event type with
+    # source=witnesr, a conflicting/non-string source, or non-string
+    # identities are malformed: alert, never revoke.
+    source = rec.get("source")
+    agent_raw = rec.get("agent_id")
+    details = rec.get("details")
+    if not isinstance(details, dict):
+        details = {}
+    auth_raw = rec.get("authenticated_agent_id",
+                       details.get("authenticated_agent_id"))
+    if "authenticated_agent_id" in rec \
+            and "authenticated_agent_id" in details \
+            and rec["authenticated_agent_id"] \
+            != details["authenticated_agent_id"]:
+        auth_raw = None  # conflicting assertions: never eligible,
+        # but the integrity signal itself still alerts (below)
+    if token is None \
+            or (source is not None
+                and _norm_token(source) != "witnesr") \
+            or (agent_raw is not None
+                and not isinstance(agent_raw, str)) \
+            or (auth_raw is not None
+                and not isinstance(auth_raw, str)):
+        return _quarantine_entry(line, rec, "witnesr",
+                                 "malformed_event")
+    agent_id = _s(agent_raw)
+    authenticated_agent_id = _s(auth_raw)
+    # An authenticated=false assertion anywhere (top level or
+    # details, any spelling _auth_value recognises: false/0/"false"/
+    # "no") contradicts the authenticated-agent assertion;
+    # contradiction resolves to not-authenticated.
+    subject_authenticated = bool(
+        agent_id and authenticated_agent_id == agent_id
+        and _auth_value(rec.get("authenticated")) is not False
+        and _auth_value(details.get("authenticated")) is not False)
+    ts_epoch, ts_iso = _event_ts(rec)
+    raw_ts = _parse_ts(rec.get("timestamp"), clamp_future=False)
+    if raw_ts is not None and raw_ts > now_epoch() + 300:
+        # Future-dated beyond clock skew: alert, never revoke. The
+        # generic future-clamp would make a pre-signed future event
+        # (or a badly skewed emitter clock) look fresh right now.
+        ts_epoch = 0
+    message = _s(rec.get("description", ""), 2000) or ""
+    context = []
+    for field in _WITNESR_CONTEXT_FIELDS:
+        value = details.get(field, rec.get(field))
+        if isinstance(value, (str, int)) \
+                and not isinstance(value, bool):
+            bounded = _s(value, 64)
+            if bounded:
+                context.append(f"{field}={bounded}")
+    if context:
+        message = (message + " [" + " ".join(context) + "]").strip()
+    claimed_id = _s(rec.get("event_id"))
+    if source_authenticated and claimed_id:
+        # Namespaced by source AND event type so a Scopr event_id
+        # cannot dedupe-poison a Witnesr event (or vice versa), and
+        # an emitter reusing one id across Witnesr types (e.g. the
+        # entry seq for both a chain break and an anchor rollback)
+        # cannot suppress the second, distinct signal.
+        event_id = f"witnesr:{token}:" + claimed_id
     else:
-        ts_iso = _s(rec.get("timestamp"), 64)
+        # Unauthenticated lines do not get to claim an event_id: an
+        # attacker pre-playing the genuine event's id must not make
+        # the later signed event dedupe away. Exact replays of the
+        # same unauthenticated line still dedupe on the hash.
+        event_id = "witnesr:" + _line_hash(line)
+    return {
+        "ts_epoch": ts_epoch, "ts_iso": ts_iso,
+        "event_type": "witnesr:" + token,
+        "src_ip": None, "username": None,
+        "message": message[:2000],
+        "raw": _sanitize(line, keep_newline=True)[:8192],
+        "event_id": event_id,
+        "agent_id": agent_id,
+        "authenticated_agent_id": authenticated_agent_id,
+        "outcome": None, "scope": None,
+        "reason": token,
+        "authenticated": subject_authenticated,
+        "source": "witnesr",
+        "source_authenticated": source_authenticated,
+    }
+
+
+def _parse_scopr_rec(line, rec, cfg):
+    if not isinstance(rec.get("event_type"), str) \
+            or not isinstance(rec.get("agent_id"), str):
+        return None
+    key = _audit_signing_key(cfg)
+    source_authenticated = False
+    if key is not None:
+        if not key or not _verify_audit_signature(rec, key):
+            return _quarantine_entry(line, rec, "scopr",
+                                     "audit_signature_invalid")
+        source_authenticated = True
+    ts_epoch, ts_iso = _event_ts(rec)
     details = rec.get("details")
     if not isinstance(details, dict):
         details = {}
@@ -456,14 +666,19 @@ def parse_scopr_line(line, cfg=None):
     # "agent-revoked" / "agent revoked" / "agent.revoked" are the
     # same reason.
     reason = _norm_token(details.get("reason"))
+    claimed_id = _s(rec.get("event_id"))
+    if claimed_id and claimed_id.lower().startswith("witnesr:"):
+        # The witnesr: event_id namespace is reserved: a Scopr line
+        # claiming "witnesr:<id>" for an agent must not dedupe-poison
+        # that agent's genuine signed Witnesr event.
+        claimed_id = "scopr:" + claimed_id
     return {
         "ts_epoch": ts_epoch, "ts_iso": ts_iso,
         "event_type": "scopr:" + _event_token(rec["event_type"]),
         "src_ip": None, "username": None,
         "message": _s(rec.get("description", ""), 2000) or "",
         "raw": _sanitize(line, keep_newline=True)[:8192],
-        "event_id": _s(rec.get("event_id")) or hashlib.sha256(
-            line.encode("utf-8", "replace")).hexdigest(),
+        "event_id": claimed_id or _line_hash(line),
         "agent_id": _s(rec.get("agent_id")),
         "outcome": _norm_outcome(rec.get("outcome")),
         "scope": _s(rec.get("scope")),
@@ -477,7 +692,48 @@ def parse_scopr_line(line, cfg=None):
                                          or _is_unauthenticated_reason(
                                              reason))
                           else None),
+        "source": "scopr",
+        "source_authenticated": source_authenticated,
     }
+
+
+def _parse_json_line(line, cfg=None):
+    rec = _load_json_rec(line)
+    if rec is None:
+        return None
+    source_is_witnesr = _norm_token(rec.get("source")) == "witnesr"
+    token = _canonical_witnesr_token(rec.get("event_type"),
+                                     source_is_witnesr)
+    if source_is_witnesr or token is not None:
+        return _parse_witnesr_rec(line, rec, cfg, token)
+    return _parse_scopr_rec(line, rec, cfg)
+
+
+def parse_scopr_line(line, cfg=None):
+    """Parse a Scopr structured JSON audit line (v0.3.0 telemetry).
+    Witnesr evidence-integrity events in the same stream are
+    dispatched to the Witnesr parser (see parse_witnesr_line).
+
+    Signed audit stream (Suite v4): when a signing key is configured
+    (env named by cfg audit_signing_key_env, default
+    SCOPR_AUDIT_SIGNING_KEY), forged or unsigned lines are quarantined
+    as scopr:audit_signature_invalid -- they alert but can never
+    trigger detection rules or auto-revocation. No key configured =
+    unsigned Scopr stream accepted (backward compatible, log file
+    must be trusted); unsigned Witnesr events still alert but can
+    never auto-revoke.
+    """
+    return _parse_json_line(line, cfg)
+
+
+def parse_witnesr_line(line, cfg=None):
+    """Parse one Witnesr evidence-integrity JSON line, or None if the
+    line is not a Witnesr event. See README for the wire format and
+    the alert-only vs auto-revoke gate."""
+    entry = _parse_json_line(line, cfg)
+    if entry is not None and entry.get("source") == "witnesr":
+        return entry
+    return None
 
 _MONTHS = {name: i + 1 for i, name in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun",
@@ -642,6 +898,12 @@ def _stored_event_type(v):
     v = (_s(v) or "").lower()
     if v.startswith("scopr:"):
         return "scopr:" + _event_token(v[6:])
+    if v.startswith("witnesr:"):
+        token = _canonical_witnesr_token(v, source_is_witnesr=True)
+        return "witnesr:" + (token or _norm_token(v[8:]) or "unknown")
+    token = _canonical_witnesr_token(v)
+    if token:
+        return "witnesr:" + token
     return v or None
 
 
@@ -666,7 +928,8 @@ def insert_log(conn, entry):
     cur.execute(
         "INSERT OR IGNORE INTO logs (ts_epoch, ts_iso, event_type, src_ip,"
         " username, message, raw, event_id, agent_id, outcome, scope, reason,"
-        " authenticated, detected) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        " authenticated, source, source_authenticated, detected)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
         (ts_epoch, _s(entry.get("ts_iso"), 64) or iso_now(),
          _stored_event_type(entry.get("event_type")),
          _s(entry.get("src_ip"), 64),
@@ -678,7 +941,10 @@ def insert_log(conn, entry):
          _s(entry.get("scope")),
          _norm_token(entry.get("reason")),
          None if _auth_value(entry.get("authenticated")) is None
-         else int(_auth_value(entry.get("authenticated")))))
+         else int(_auth_value(entry.get("authenticated"))),
+         _norm_token(entry.get("source")),
+         None if _auth_value(entry.get("source_authenticated")) is None
+         else int(_auth_value(entry.get("source_authenticated")))))
     conn.commit()
     return cur.lastrowid if cur.rowcount else None
 
@@ -1202,17 +1468,50 @@ def _distinct_pairs_in_window(conn, ts, window, threshold):
 
 def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                            alerts_json_file=None):
-    """Rules over Scopr audit telemetry: AI-agent behaviour detection."""
+    """Rules over Scopr audit telemetry (AI-agent behaviour) and
+    Witnesr evidence-integrity signals."""
     agent = _s(entry.get("agent_id"))
     event_type = (_s(entry.get("event_type")) or "").lower()
-    if not event_type.startswith("scopr:") or not agent:
+    source = _norm_token(entry.get("source"))
+    witnesr_token = _canonical_witnesr_token(
+        event_type,
+        source_is_witnesr=(source == "witnesr"
+                           or event_type.startswith("witnesr:")))
+    is_witnesr = bool(witnesr_token) or source == "witnesr" \
+        or event_type.startswith("witnesr:")
+    if is_witnesr:
+        # Witnesr events may name no agent at all (ledger-wide
+        # integrity failure); agent is optional here, unlike Scopr.
+        if witnesr_token:
+            event_type = "witnesr:" + witnesr_token
+        elif event_type.startswith("witnesr:"):
+            event_type = "witnesr:" + (_norm_token(event_type[8:])
+                                       or "unknown")
+        else:
+            event_type = "witnesr:malformed_event"
+    elif not event_type.startswith("scopr:") or not agent:
         return
     if event_type.startswith("scopr:scopr:"):
         event_type = "scopr:" + _event_token(event_type[6:])
+    authenticated = _auth_value(entry.get("authenticated"))
+    if "authenticated_agent_id" in entry:
+        # The authenticated identity must be the named agent itself;
+        # an authenticated *other* agent never makes the named
+        # (possibly victim) agent revocable.
+        authenticated = bool(
+            agent
+            and _s(entry.get("authenticated_agent_id")) == agent
+            and authenticated is not False)
     entry = dict(entry, agent_id=agent, event_type=event_type,
                  outcome=_norm_outcome(entry.get("outcome")),
                  reason=_norm_token(entry.get("reason")),
-                 authenticated=_auth_value(entry.get("authenticated")))
+                 authenticated=authenticated,
+                 source="witnesr" if is_witnesr else source,
+                 # Fail closed: only an explicit true (set by the
+                 # parser after HMAC verification, or persisted from
+                 # such a parse) counts as a trusted source.
+                 source_authenticated=_auth_value(
+                     entry.get("source_authenticated")) is True)
     cfg = cfg or {}
     # Next-ingest consumption of pending revokes (throttled inside).
     retry_pending_revokes(conn, cfg, alerts_file=alerts_file,
@@ -1283,6 +1582,72 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
             else:
                 with _revoke_lock:
                     _mark_pending_revoke(agent, conn)
+
+    # --- Witnesr evidence-integrity signals ---
+    # Alert always, on a single event. Auto-revoke (via fire(), so
+    # the stale-event guard, recent-revoke dedupe and pending-revoke
+    # retry all apply) only when the source signature verified AND
+    # the event authenticated the named agent as the implicated
+    # actor. Every other combination is alert-only: an unauthenticated
+    # event naming a victim must never frame them, and a signed event
+    # that merely names an agent does not prove that agent did it.
+    if is_witnesr:
+        token = entry["event_type"][len("witnesr:"):]
+        if token in ("audit_signature_invalid", "malformed_event"):
+            # Global dedupe (agent_id=None): claimed identity is
+            # attacker-controlled; rotating it must not mint alerts.
+            raise_alert(
+                conn,
+                "witnesr_signature_invalid"
+                if token == "audit_signature_invalid"
+                else "witnesr_malformed_event",
+                "Forged, unsigned or malformed Witnesr event "
+                "quarantined; not acted on",
+                alerts_file=alerts_file, severity="high", agent_id=None,
+                alerts_json_file=alerts_json_file)
+            return
+        if token not in WITNESR_EVENTS:
+            raise_alert(conn, "witnesr_unknown_event",
+                        f"Unknown Witnesr event {token} - alert only",
+                        alerts_file=alerts_file, severity="medium",
+                        agent_id=None,
+                        alerts_json_file=alerts_json_file)
+            return
+        severity, label = WITNESR_EVENTS[token]
+        message = _sanitize(str(entry.get("message") or ""))[:500]
+        suffix = f" - {message}" if message else ""
+        if entry["source_authenticated"] and agent \
+                and entry.get("authenticated") is True:
+            fire(token,
+                 f"Witnesr {label}; signed Witnesr event "
+                 f"authenticated agent {agent} as implicated"
+                 f"{suffix}", severity)
+        elif entry["source_authenticated"]:
+            named = (f"agent {agent} named but not authenticated "
+                     "as implicated actor" if agent
+                     else "no agent implicated")
+            raise_alert(conn, token,
+                        f"Witnesr {label} (signed event); {named} - "
+                        f"alert only, no auto-revoke{suffix}",
+                        alerts_file=alerts_file, severity=severity,
+                        agent_id=agent,
+                        alerts_json_file=alerts_json_file)
+        else:
+            # Unauthenticated source: global alert dedupe and no
+            # agent_id on the alert, so rotating claimed victims
+            # cannot spam alerts or frame anyone in structured
+            # output. The claimed name stays in the details text,
+            # labelled as claimed, and in the stored raw line.
+            claimed = (f"claimed agent {agent}" if agent
+                       else "no agent claimed")
+            raise_alert(conn, token,
+                        f"Witnesr {label} reported by unauthenticated "
+                        f"source; {claimed} not acted on - alert "
+                        f"only, no auto-revoke{suffix}",
+                        alerts_file=alerts_file, severity=severity,
+                        agent_id=None,
+                        alerts_json_file=alerts_json_file)
+        return
 
     # Quarantined forged/unsigned audit lines: alert, never auto-revoke
     # (the claimed agent_id is attacker-controlled).
@@ -1359,7 +1724,8 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
             return
         threshold = _cfg_int(cfg, "agent_denial_threshold", 3)
         count = _window_max_count(
-            conn, "agent_id = ? AND authenticated = 0", (agent,),
+            conn, "agent_id = ? AND authenticated = 0"
+            " AND event_type LIKE 'scopr:%'", (agent,),
             ts, window, threshold)
         if count >= threshold:
             raise_alert(conn, "agent_credential_guessing",
@@ -1376,7 +1742,8 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         long_threshold = _cfg_int(
             cfg, "credential_guessing_long_threshold", 10)
         count = _window_max_count(
-            conn, "agent_id = ? AND authenticated = 0", (agent,),
+            conn, "agent_id = ? AND authenticated = 0"
+            " AND event_type LIKE 'scopr:%'", (agent,),
             ts, long_window, long_threshold)
         if count >= long_threshold:
             raise_alert(conn, "agent_credential_guessing_persistent",
@@ -1608,6 +1975,19 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                  "medium")
 
 
+def detect_witnesr_signals(conn, entry, cfg, alerts_file=None,
+                           alerts_json_file=None):
+    """Detection for one parsed Witnesr event (see
+    parse_witnesr_line). Non-Witnesr entries are ignored."""
+    event_type = (_s(entry.get("event_type")) or "").lower()
+    if _norm_token(entry.get("source")) == "witnesr" \
+            or event_type.startswith("witnesr:") \
+            or _canonical_witnesr_token(event_type):
+        detect_agent_anomalies(conn, entry, cfg,
+                               alerts_file=alerts_file,
+                               alerts_json_file=alerts_json_file)
+
+
 def _open_log(path):
     """Open a log with encoding sniffed from its BOM: UTF-16/32 logs
     (Windows shippers) previously decoded to NUL-riddled junk and
@@ -1663,13 +2043,15 @@ def _detect_entry(conn, entry, cfg, alerts_file, alerts_json_file):
 def _stored_entry(conn, row_id):
     row = conn.execute(
         "SELECT ts_epoch, ts_iso, event_type, src_ip, username, message,"
-        " raw, event_id, agent_id, outcome, scope, reason, authenticated"
+        " raw, event_id, agent_id, outcome, scope, reason, authenticated,"
+        " source, source_authenticated"
         " FROM logs WHERE id = ?", (row_id,)).fetchone()
     if row is None:
         return None
     keys = ("ts_epoch", "ts_iso", "event_type", "src_ip", "username",
             "message", "raw", "event_id", "agent_id", "outcome",
-            "scope", "reason", "authenticated")
+            "scope", "reason", "authenticated", "source",
+            "source_authenticated")
     return dict(zip(keys, row))
 
 
@@ -2126,7 +2508,8 @@ def main():
     if signing_key is None:
         print("Tripwr: no audit signing key in "
               f"${cfg.get('audit_signing_key_env')}: unsigned Scopr "
-              "audit lines are accepted (trusted log file only).",
+              "audit lines are accepted (trusted log file only); "
+              "Witnesr events alert but can never auto-revoke.",
               file=sys.stderr)
     elif not signing_key:
         print(f"Tripwr: ${cfg.get('audit_signing_key_env')} is set but "

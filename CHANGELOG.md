@@ -1,5 +1,32 @@
 # Changelog
 
+## Suite v4.7 — 2027-01-02
+
+Witnesr key rotation + external tip anchoring (rollback detection),
+Tripwr Witnesr chain-break signals, framing-safe. 431->483 tests.
+
+## Unreleased — Witnesr evidence-integrity signals (local only)
+
+Tripwr now ingests Witnesr events (chain verification failure, chain
+break, anchor mismatch, anchor rollback, key-rotation failure) from
+the same JSON-lines path as Scopr telemetry, alerting on a single
+event. Auto-revoke requires a verified HMAC signature (same
+signed-stream key/mechanism as Scopr) AND an
+`authenticated_agent_id` identical to the named `agent_id`;
+unauthenticated events naming a victim, signed-but-merely-named
+agents, forged/unsigned lines (quarantined as
+`witnesr_signature_invalid` when a key is configured) and malformed
+events (`witnesr_malformed_event`) are alert-only. Unsigned streams
+never revoke on Witnesr events and cannot claim an `event_id`
+(replay/dedupe-poisoning guard); duplicate `event_id`s never
+double-revoke (namespaced per source+type; Scopr lines cannot
+claim the `witnesr:` id namespace), contradictory
+`authenticated: false` spellings and future-dated events are
+alert-only. `source`/`source_authenticated` are persisted so
+crash-recovery detection applies the same gate, and Witnesr rows no
+longer count toward Scopr credential-guessing. Wire format
+documented in README. 131 -> 157 tests.
+
 ## Suite v4.6 — 2027-01-02
 
 FP calibration 0.63%->0.045%, low-and-slow colluding detection,

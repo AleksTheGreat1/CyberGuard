@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS logs (
     scope TEXT,
     reason TEXT,
     authenticated INTEGER,
+    source TEXT,
+    source_authenticated INTEGER,
     detected INTEGER NOT NULL DEFAULT 1,
     detected_epoch INTEGER
 );

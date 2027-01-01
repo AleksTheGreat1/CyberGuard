@@ -52,3 +52,9 @@ credential_guessing_long_threshold: 10
 revoked_reuse_long_threshold: 3
 revoked_reuse_multi_agent_threshold: 3
 revoked_reuse_multi_window_seconds: 3600
+
+# Witnesr evidence-integrity signals: add the Witnesr JSON-lines log
+# to log_files above (separate file or mixed with the Scopr stream).
+# Events alert always; auto-revoke additionally requires the audit
+# signing key (SCOPR_AUDIT_SIGNING_KEY) to verify AND the event's
+# authenticated_agent_id to equal its agent_id. See README.
