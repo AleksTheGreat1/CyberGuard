@@ -115,7 +115,7 @@ def parse_scopr_line(line, cfg=None):
             # Hash of the raw line, never the claimed event_id: a forged
             # line must not poison dedupe for the genuine event.
             "event_id": hashlib.sha256(line.encode()).hexdigest(),
-            "agent_id": agent if isinstance(agent, str) else "unknown",
+            "agent_id": agent[:128] if isinstance(agent, str) else "unknown",
             "outcome": "denied", "scope": None,
             "reason": "audit_signature_invalid",
         }
@@ -131,19 +131,25 @@ def parse_scopr_line(line, cfg=None):
     details = rec.get("details")
     if not isinstance(details, dict):
         details = {}
-    def _s(v):
-        return v if isinstance(v, str) else (None if v is None else str(v))
+    def _s(v, limit=128):
+        if v is None:
+            return None
+        return (v if isinstance(v, str) else str(v))[:limit]
     return {
         "ts_epoch": ts_epoch, "ts_iso": ts,
         "event_type": "scopr:" + str(rec["event_type"])[:128],
         "src_ip": None, "username": None,
-        "message": _s(rec.get("description", ""))[:2000],
+        "message": _s(rec.get("description", ""), 2000),
         "raw": line[:65536],
         "event_id": _s(rec.get("event_id")),
         "agent_id": _s(rec.get("agent_id")),
-        "outcome": _s(rec.get("outcome")),
+        "outcome": _s(rec.get("outcome"), 32),
         "scope": _s(rec.get("scope")),
         "reason": _s(details.get("reason")),
+        # Round 7: was the caller authenticated as this agent? Denials
+        # with authenticated=false are credential guessing against a
+        # claimed id and must never auto-revoke the victim.
+        "authenticated": details.get("authenticated"),
     }
 
 
@@ -177,7 +183,16 @@ def parse_line(line, cfg=None):
         ts_text = f"{month_str} {day} {year} {timestr} +0000"
         try:
             ts_dt = datetime.strptime(ts_text, "%b %d %Y %H:%M:%S %z")
+            if ts_dt.timestamp() > now_epoch() + 86400:
+                # Year-boundary line (e.g. Dec 31 read on Jan 1): it
+                # belongs to last year, not ~a year in the future.
+                try:
+                    ts_dt = ts_dt.replace(year=year - 1)
+                except ValueError:
+                    pass
             ts_epoch = int(ts_dt.timestamp())
+            if ts_epoch > now_epoch() + 300:
+                ts_epoch = now_epoch()
             ts_iso = ts_dt.astimezone(timezone.utc).isoformat()
         except Exception:
             ts_epoch = now_epoch()
@@ -223,15 +238,16 @@ def raise_alert(conn, alert_type, details, alerts_file=None,
     cur = conn.cursor()
     # Dedupe: same alert type for same agent/IP within 60s fires once,
     # so a burst (or replayed log) cannot spam alerts / revoke calls.
-    if agent_id or src_ip:
-        recent = cur.execute(
-            "SELECT COUNT(*) FROM alerts WHERE alert_type = ?"
-            " AND COALESCE(agent_id,'') = COALESCE(?,'')"
-            " AND COALESCE(src_ip,'') = COALESCE(?,'')"
-            " AND ts_epoch >= ?",
-            (alert_type, agent_id, src_ip, ts_epoch - 60)).fetchone()[0]
-        if recent:
-            return
+    # Applies to global alerts (agent/IP both None) too, so forged-line
+    # floods cannot mint an alert per line.
+    recent = cur.execute(
+        "SELECT COUNT(*) FROM alerts WHERE alert_type = ?"
+        " AND COALESCE(agent_id,'') = COALESCE(?,'')"
+        " AND COALESCE(src_ip,'') = COALESCE(?,'')"
+        " AND ts_epoch >= ?",
+        (alert_type, agent_id, src_ip, ts_epoch - 60)).fetchone()[0]
+    if recent:
+        return False
     cur.execute(
         "INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details, severity,"
         " agent_id, src_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -250,6 +266,7 @@ def raise_alert(conn, alert_type, details, alerts_file=None,
                   "src_ip": src_ip, "details": details}
         with open(alerts_json_file, "a") as f:
             f.write(json.dumps(record) + "\n")
+    return True
 
 
 def detect_failed_login_threshold(conn, entry, threshold, window_seconds,
@@ -300,8 +317,6 @@ def revoke_agent_via_scopr(agent_id, cfg):
     """
     if not cfg.get("auto_revoke_enabled"):
         return False
-    if agent_id in _auto_revoked_agents:
-        return False
     base = str(cfg.get("scopr_base_url", "http://127.0.0.1:8000")).rstrip("/")
     key_env = cfg.get("scopr_admin_key_env", "SCOPR_ADMIN_KEY")
     admin_key = os.environ.get(key_env, "")
@@ -316,8 +331,6 @@ def revoke_agent_via_scopr(agent_id, cfg):
             ok = 200 <= resp.status < 300
     except Exception:
         return False
-    if ok:
-        _auto_revoked_agents.add(agent_id)
     return ok
 
 
@@ -332,10 +345,16 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
     cur = conn.cursor()
 
     def fire(alert_type, details, severity):
-        raise_alert(conn, alert_type, details, alerts_file=alerts_file,
-                    severity=severity, agent_id=agent,
-                    alerts_json_file=alerts_json_file)
-        if severity in ("high", "critical") and revoke_agent_via_scopr(agent, cfg):
+        # Round 7: revoke only when the alert actually fired (not on
+        # deduped repeats), but DO revoke again on a later fresh burst
+        # — an admin-reactivated agent that misbehaves again must not
+        # be immune because Tripwr revoked it once in this process.
+        fired = raise_alert(conn, alert_type, details,
+                            alerts_file=alerts_file, severity=severity,
+                            agent_id=agent,
+                            alerts_json_file=alerts_json_file)
+        if fired and severity in ("high", "critical") \
+                and revoke_agent_via_scopr(agent, cfg):
             raise_alert(conn, "agent_auto_revoked",
                         f"Tripwr automatically revoked agent {agent} "
                         f"via Scopr after {alert_type}",
@@ -345,11 +364,36 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
     # Quarantined forged/unsigned audit lines: alert, never auto-revoke
     # (the claimed agent_id is attacker-controlled).
     if entry["event_type"] == "scopr:audit_signature_invalid":
+        # Dedupe globally (agent_id=None): the claimed agent is
+        # attacker-controlled, so rotating it must not mint an alert
+        # (and a DB row / alerts-file line) per forged log line.
         raise_alert(conn, "audit_signature_invalid",
                     "Forged or unsigned Scopr audit line quarantined; "
                     "not acted on", alerts_file=alerts_file,
-                    severity="high", agent_id=agent,
+                    severity="high", agent_id=None,
                     alerts_json_file=alerts_json_file)
+        return
+
+    # Unauthenticated denials (wrong secret for a claimed agent_id) are
+    # credential guessing, not the victim misbehaving: alert, never
+    # auto-revoke, and never count toward the victim's denial burst.
+    if entry.get("authenticated") is False \
+            or entry.get("reason") == "invalid_agent_secret":
+        threshold = cfg.get("agent_denial_threshold", 3)
+        count = cur.execute(
+            "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
+            " AND reason = 'invalid_agent_secret'"
+            " AND ts_epoch >= ? AND ts_epoch <= ?",
+            (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
+        if count >= threshold:
+            raise_alert(conn, "agent_credential_guessing",
+                        f"{count} failed authentication attempts naming "
+                        f"agent {agent} in {window} seconds - possible "
+                        f"credential guessing (not auto-revoked: caller "
+                        f"was unauthenticated)",
+                        alerts_file=alerts_file, severity="high",
+                        agent_id=agent,
+                        alerts_json_file=alerts_json_file)
         return
 
     # Rate-limit flood signal from Scopr. Alert only, never auto-revoke:
@@ -382,7 +426,9 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         threshold = cfg.get("agent_denial_threshold", 3)
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
-            " AND outcome = 'denied' AND ts_epoch >= ? AND ts_epoch <= ?",
+            " AND outcome = 'denied'"
+            " AND COALESCE(reason, '') != 'invalid_agent_secret'"
+            " AND ts_epoch >= ? AND ts_epoch <= ?",
             (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
         if count >= threshold:
             fire("agent_denial_burst",
@@ -392,7 +438,9 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         probe_threshold = cfg.get("scope_probing_threshold", 3)
         scopes = cur.execute(
             "SELECT COUNT(DISTINCT scope) FROM logs WHERE agent_id = ?"
-            " AND outcome = 'denied' AND scope IS NOT NULL"
+            " AND outcome = 'denied'"
+            " AND COALESCE(reason, '') != 'invalid_agent_secret'"
+            " AND scope IS NOT NULL"
             " AND ts_epoch >= ? AND ts_epoch <= ?",
             (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
         if scopes >= probe_threshold:
@@ -482,7 +530,7 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
 def process_file(path, conn, cfg, follow=False):
     alerts_file = cfg.get("alerts_file")
     alerts_json_file = cfg.get("alerts_json_file")
-    fh = open(path, "r")
+    fh = open(path, "r", errors="replace")
     try:
         inode = os.fstat(fh.fileno()).st_ino
         if follow:
@@ -507,7 +555,7 @@ def process_file(path, conn, cfg, follow=False):
                 # following a dead inode forever.
                 if st.st_ino != inode or st.st_size < fh.tell():
                     fh.close()
-                    fh = open(path, "r")
+                    fh = open(path, "r", errors="replace")
                     inode = os.fstat(fh.fileno()).st_ino
                 continue
             parsed = parse_line(line, cfg)
@@ -590,6 +638,16 @@ def load_config(path):
     if not isinstance(cfg.get("audit_signing_key_env"), str) \
             or not cfg["audit_signing_key_env"]:
         raise ValueError("config: audit_signing_key_env must be a non-empty string")
+    # Round 7: a quoted "false" is truthy in Python — auto-revoke must
+    # only ever be enabled by a real YAML boolean.
+    if "auto_revoke_enabled" in cfg \
+            and not isinstance(cfg["auto_revoke_enabled"], bool):
+        raise ValueError(
+            "config: auto_revoke_enabled must be true or false, "
+            f"got {cfg['auto_revoke_enabled']!r}")
+    for key in ("scopr_base_url", "scopr_admin_key_env"):
+        if key in cfg and not isinstance(cfg[key], str):
+            raise ValueError(f"config: {key} must be a string")
     if (not isinstance(cfg["log_files"], list) or not cfg["log_files"]
             or not all(isinstance(x, str) and x for x in cfg["log_files"])):
         raise ValueError("config: log_files must be a non-empty list of paths")
