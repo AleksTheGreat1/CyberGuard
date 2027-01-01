@@ -1,5 +1,22 @@
 # Changelog
 
+## Suite v4.4 — 2027-01-01
+
+1-hour adversarial marathon: gerund intent, claim/revoke race,
+probe-spec disclosure, framing variants, syslog formats, Witnesr
+duplicate-key VALID, missing-DB VALID, quickstart env/port race.
+221->389 tests.
+
+## Unreleased — Tripwr adversarial marathon #2, 2027-01-01 (local only)
+
+Unauthenticated-reason family matching (new proof-failure reason names
+no longer frame victims into auto-revoke), ISO-8601/RFC 5424 syslog and
+exact-sshd parsing, username `from`-injection and `sshd-evil` framing
+closed, per-agent event_id dedupe, stale-alert dedupe evasion, future
+alert-row suppression, empty signing key fails closed, duplicate
+JSON/YAML keys rejected, symlink/FIFO config abuse, tail truncation
+and oversized-line handling, same-scope flood bound. 73 -> 98 tests.
+
 ## Suite v4.3 — 2027-01-01
 
 20-minute adversarial marathon: Witnesr total-forgery (zero key)

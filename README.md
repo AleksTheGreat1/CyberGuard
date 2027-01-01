@@ -30,8 +30,8 @@ High/critical alerts can auto-revoke the rogue via Scopr
 
 ## What it does
 
-- Ingests and parses syslog-style lines (including `sshd` failed-login
-  entries) and simple ISO-timestamp lines.
+- Ingests and parses syslog lines (classic, ISO-8601 and RFC 5424,
+  including `sshd` failed-login entries) and simple ISO-timestamp lines.
 - Stores every parsed event in SQLite (`logs` table) with indexes on event
   type, source IP, and timestamp for correlation queries.
 - Detects brute-force patterns: when failed logins from one IP reach the
@@ -42,8 +42,9 @@ High/critical alerts can auto-revoke the rogue via Scopr
   - `agent_scope_probing` — denials across several distinct scopes
   - `revoked_agent_activity` (critical) — credentials presented after revocation
   - `agent_token_velocity` — abnormal token-minting rate
-- Idempotent ingestion: Scopr events dedupe on `event_id`, other lines on a
-  SHA-256 fingerprint, so re-running over a log never double-counts.
+- Idempotent ingestion: Scopr events dedupe per agent on `event_id`, other
+  lines on a SHA-256 fingerprint, so re-running over a log never
+  double-counts and one agent cannot poison another's event IDs.
 - Writes severity-tagged alerts to the console, `alerts.txt`, structured
   JSON lines in `alerts.jsonl`, and the `alerts` table.
 - Ships with a sample log, a bash log-feed simulator for live demos, and a

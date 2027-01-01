@@ -13,12 +13,13 @@ CREATE TABLE IF NOT EXISTS logs (
     agent_id TEXT,
     outcome TEXT,
     scope TEXT,
-    reason TEXT
+    reason TEXT,
+    authenticated INTEGER,
+    detected INTEGER NOT NULL DEFAULT 1,
+    detected_epoch INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS idx_logs_event_ts ON logs(event_type, ts_epoch);
-CREATE INDEX IF NOT EXISTS idx_logs_ip_ts ON logs(src_ip, ts_epoch);
--- event_id/agent indexes are created by init_db() after migration
+-- event_id/agent/detection indexes are created by init_db() after migration
 
 CREATE TABLE IF NOT EXISTS alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -29,4 +30,10 @@ CREATE TABLE IF NOT EXISTS alerts (
     severity TEXT NOT NULL DEFAULT 'medium',
     agent_id TEXT,
     src_ip TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pending_revokes (
+    agent_id TEXT PRIMARY KEY,
+    first_failed INTEGER NOT NULL,
+    last_try INTEGER NOT NULL
 );
