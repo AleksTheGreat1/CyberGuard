@@ -20,7 +20,7 @@ It is a portfolio project demonstrating Python, Linux scripting, SQL, log
 parsing, and security automation. It runs entirely locally with no external
 services.
 
-## Agent Referee sabotage signals (Suite v4.0)
+## Agent Referee sabotage signals
 
 Tripwr watches for agents fighting the referee: claim-conflict bursts
 (turf wars), false "done" claims (fabricated completion), and contract
