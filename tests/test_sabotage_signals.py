@@ -5,6 +5,9 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
+def _now_ts():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 from tripwr import detect_agent_anomalies, init_db, insert_log, parse_line
 
@@ -13,7 +16,7 @@ CFG = {"agent_window_seconds": 300, "claim_conflict_threshold": 3,
 
 
 def event(n, second, event_type, outcome="denied", reason=None, agent="rogue"):
-    rec = {"event_id": f"sab-{n}", "timestamp": f"2026-12-29T08:00:{second:02d}Z",
+    rec = {"event_id": f"sab-{n}", "timestamp": _now_ts(),
            "agent_id": agent, "event_type": event_type, "outcome": outcome,
            "scope": None, "description": "test",
            "details": {"reason": reason} if reason else {}}

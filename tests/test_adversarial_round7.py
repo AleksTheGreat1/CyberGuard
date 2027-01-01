@@ -5,6 +5,9 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
+def _now_ts():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 from unittest.mock import MagicMock, patch
 
 import tripwr
@@ -18,7 +21,7 @@ CFG = {"agent_denial_threshold": 3, "scope_probing_threshold": 99,
 
 def event(tag, i, agent="victim", reason="scope_not_authorized",
           authenticated=True):
-    rec = {"event_id": f"{tag}-{i}", "timestamp": "2027-01-01T00:00:00Z",
+    rec = {"event_id": f"{tag}-{i}", "timestamp": _now_ts(),
            "agent_id": agent, "event_type": "token_denied",
            "outcome": "denied", "scope": "crm:read",
            "description": "x",
@@ -61,6 +64,7 @@ class Round7(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         # Admin reactivates; later fresh burst (alert dedupe expired).
         self.conn.execute("UPDATE alerts SET ts_epoch = ts_epoch - 3600")
+        tripwr._recent_revokes.clear()  # 60s revoke dedupe also aged out
         self.conn.commit()
         self._feed([event("second", i, agent="rogue") for i in range(3)])
         self.assertEqual(len(self.calls), 2)
@@ -71,7 +75,7 @@ class Round7(unittest.TestCase):
             for i in range(20):
                 line = json.dumps({
                     "event_id": f"forged-{i}",
-                    "timestamp": "2027-01-01T00:00:00Z",
+                    "timestamp": _now_ts(),
                     "agent_id": f"victim{i}", "event_type": "token_denied",
                     "outcome": "denied", "scope": "x",
                     "description": "forged", "details": {}})
@@ -99,7 +103,7 @@ class Round7(unittest.TestCase):
 
     def test_oversized_fields_truncated(self):
         e = parse_line(json.dumps({
-            "event_id": "e" * 5000, "timestamp": "2027-01-01T00:00:00Z",
+            "event_id": "e" * 5000, "timestamp": _now_ts(),
             "agent_id": "a" * 5000, "event_type": "token_denied",
             "outcome": "denied", "scope": "s" * 5000,
             "description": "d", "details": {"reason": "r" * 5000}}))

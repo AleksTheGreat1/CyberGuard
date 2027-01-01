@@ -7,6 +7,9 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
+def _now_ts():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 from unittest.mock import patch
 
 import tripwr

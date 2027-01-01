@@ -44,7 +44,8 @@ def init_db(db_file):
         cur.executescript(f.read())
     # Migrate pre-v0.2 databases in place.
     for col, ddl in [("event_id", "TEXT"), ("agent_id", "TEXT"),
-                     ("outcome", "TEXT"), ("scope", "TEXT"), ("reason", "TEXT")]:
+                     ("outcome", "TEXT"), ("scope", "TEXT"), ("reason", "TEXT"),
+                     ("authenticated", "INTEGER")]:
         _ensure_column(conn, "logs", col, ddl)
     for col, ddl in [("severity", "TEXT NOT NULL DEFAULT 'medium'"),
                      ("agent_id", "TEXT"), ("src_ip", "TEXT")]:
@@ -56,6 +57,10 @@ def init_db(db_file):
         "CREATE INDEX IF NOT EXISTS idx_logs_agent_ts "
         "ON logs(agent_id, ts_epoch)")
     conn.commit()
+    try:
+        os.chmod(db_file, 0o600)  # alerts/logs name agents; was 0640
+    except OSError:
+        pass
     return conn
 
 
@@ -146,10 +151,15 @@ def parse_scopr_line(line, cfg=None):
         "outcome": _s(rec.get("outcome"), 32),
         "scope": _s(rec.get("scope")),
         "reason": _s(details.get("reason")),
-        # Round 7: was the caller authenticated as this agent? Denials
-        # with authenticated=false are credential guessing against a
-        # claimed id and must never auto-revoke the victim.
-        "authenticated": details.get("authenticated"),
+        # Was the caller authenticated as this agent? Only a real JSON
+        # true counts: "false"/0/missing on a proof-failure reason
+        # (pop_*, obsolete/revoked token) is an unauthenticated caller
+        # naming a victim, never grounds to auto-revoke them.
+        "authenticated": (True if details.get("authenticated") is True
+                          else False if ("authenticated" in details
+                                         or details.get("reason") in
+                                         UNAUTHENTICATED_REASONS)
+                          else None),
     }
 
 
@@ -220,12 +230,14 @@ def insert_log(conn, entry):
     cur = conn.cursor()
     cur.execute(
         "INSERT OR IGNORE INTO logs (ts_epoch, ts_iso, event_type, src_ip,"
-        " username, message, raw, event_id, agent_id, outcome, scope, reason)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " username, message, raw, event_id, agent_id, outcome, scope, reason,"
+        " authenticated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (entry["ts_epoch"], entry["ts_iso"], entry["event_type"],
          entry.get("src_ip"), entry.get("username"), entry.get("message"),
          entry.get("raw"), event_id, entry.get("agent_id"),
-         entry.get("outcome"), entry.get("scope"), entry.get("reason")))
+         entry.get("outcome"), entry.get("scope"), entry.get("reason"),
+         None if entry.get("authenticated") is None
+         else int(bool(entry["authenticated"]))))
     conn.commit()
     return cur.lastrowid if cur.rowcount else None
 
@@ -293,10 +305,17 @@ def detect_failed_login_threshold(conn, entry, threshold, window_seconds,
 
 
 REVOKED_REASONS = {"agent_revoked", "token_version_obsolete"}
+# Proof-failure reasons: caller held at most a stolen/old token, not
+# the agent secret or PoP key. Alert only, never auto-revoke.
+UNAUTHENTICATED_REASONS = REVOKED_REASONS | {
+    "invalid_agent_secret", "pop_missing", "pop_invalid", "pop_stale",
+    "pop_replay", "pop_binding_mismatch", "invalid_token",
+    "token_expired"}
 
 
 # --- Closed loop: Tripwr -> Scopr automatic revocation ---
 _auto_revoked_agents = set()
+_recent_revokes = {}
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow redirects with the admin key attached."""
@@ -353,8 +372,15 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                             alerts_file=alerts_file, severity=severity,
                             agent_id=agent,
                             alerts_json_file=alerts_json_file)
-        if fired and severity in ("high", "critical") \
+        # Historic-log replay: re-feeding an old signed audit log into a
+        # fresh Tripwr must not revoke agents for last month's events.
+        stale = entry["ts_epoch"] < now_epoch() - cfg.get(
+            "stale_event_seconds", 900)
+        recent_revoke = _recent_revokes.get(agent, 0) > now_epoch() - 60
+        if fired and severity in ("high", "critical") and not stale \
+                and not recent_revoke \
                 and revoke_agent_via_scopr(agent, cfg):
+            _recent_revokes[agent] = now_epoch()
             raise_alert(conn, "agent_auto_revoked",
                         f"Tripwr automatically revoked agent {agent} "
                         f"via Scopr after {alert_type}",
@@ -378,11 +404,21 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
     # credential guessing, not the victim misbehaving: alert, never
     # auto-revoke, and never count toward the victim's denial burst.
     if entry.get("authenticated") is False \
-            or entry.get("reason") == "invalid_agent_secret":
+            or entry.get("reason") in UNAUTHENTICATED_REASONS:
+        if entry.get("reason") in REVOKED_REASONS:
+            # Alert critical, never auto-revoke: an old/stolen token
+            # replayed after reactivation must not kill the agent again.
+            raise_alert(conn, "revoked_agent_activity",
+                        f"Agent {agent} presented credentials after "
+                        f"revocation ({entry['reason']}) - alert only, "
+                        f"caller was unauthenticated",
+                        alerts_file=alerts_file, severity="critical",
+                        agent_id=agent, alerts_json_file=alerts_json_file)
+            return
         threshold = cfg.get("agent_denial_threshold", 3)
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
-            " AND reason = 'invalid_agent_secret'"
+            " AND authenticated = 0"
             " AND ts_epoch >= ? AND ts_epoch <= ?",
             (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
         if count >= threshold:
@@ -415,18 +451,12 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                         alerts_json_file=alerts_json_file)
         return
 
-    # Revoked / obsolete credentials presented again: immediate, critical.
-    if entry.get("reason") in REVOKED_REASONS:
-        fire("revoked_agent_activity",
-             f"Agent {agent} presented credentials after revocation "
-             f"({entry['reason']})", "critical")
-        return
-
     if entry.get("outcome") == "denied":
         threshold = cfg.get("agent_denial_threshold", 3)
         count = cur.execute(
             "SELECT COUNT(*) FROM logs WHERE agent_id = ?"
             " AND outcome = 'denied'"
+            " AND COALESCE(authenticated, 1) != 0"
             " AND COALESCE(reason, '') != 'invalid_agent_secret'"
             " AND ts_epoch >= ? AND ts_epoch <= ?",
             (agent, cutoff, entry["ts_epoch"])).fetchone()[0]
@@ -439,6 +469,7 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         scopes = cur.execute(
             "SELECT COUNT(DISTINCT scope) FROM logs WHERE agent_id = ?"
             " AND outcome = 'denied'"
+            " AND COALESCE(authenticated, 1) != 0"
             " AND COALESCE(reason, '') != 'invalid_agent_secret'"
             " AND scope IS NOT NULL"
             " AND ts_epoch >= ? AND ts_epoch <= ?",
@@ -628,7 +659,7 @@ def load_config(path):
                 "claim_conflict_threshold", "false_done_threshold",
                 "contract_abuse_threshold", "duplicate_session_threshold",
                 "claim_warning_threshold", "claim_too_broad_threshold",
-                "rate_limit_threshold"):
+                "rate_limit_threshold", "stale_event_seconds"):
         value = cfg.get(key)
         if value is None:
             continue

@@ -2,6 +2,9 @@
 import json, os, tempfile, unittest
 from unittest.mock import patch, MagicMock
 import tripwr
+from datetime import datetime, timezone
+def _now_ts():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 from tripwr import detect_agent_anomalies, init_db, insert_log, parse_line
 
 CFG = {"agent_denial_threshold": 3, "scope_probing_threshold": 99,
@@ -9,7 +12,7 @@ CFG = {"agent_denial_threshold": 3, "scope_probing_threshold": 99,
        "scopr_base_url": "http://scopr.test", "scopr_admin_key_env": "SCOPR_ADMIN_KEY"}
 
 def event(n):
-    rec = {"event_id": f"cl-{n}", "timestamp": f"2026-12-29T00:00:0{n}Z",
+    rec = {"event_id": f"cl-{n}", "timestamp": _now_ts(),
            "agent_id": "rogue_agent", "event_type": "token_denied",
            "outcome": "denied", "scope": "crm:delete",
            "description": "test", "details": {"reason": "scope_not_authorized"}}

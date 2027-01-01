@@ -6,6 +6,9 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
+def _now_ts():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 from tripwr import (
     detect_agent_anomalies,
@@ -29,7 +32,7 @@ def scopr_event(n, second, event_type="token_denied", outcome="denied",
                 agent="crm_agent"):
     rec = {
         "event_id": f"evt-{n}",
-        "timestamp": f"2026-12-28T08:00:{second:02d}Z",
+        "timestamp": _now_ts(),
         "agent_id": agent,
         "event_type": event_type,
         "outcome": outcome,
