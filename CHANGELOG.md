@@ -1,5 +1,26 @@
 # Changelog
 
+## Suite v4.6 — 2027-01-02
+
+FP calibration 0.63%->0.045%, low-and-slow colluding detection,
+claim expiry index (latency tail), critical PoP small-order forgery
+closed, auto-seal idempotency. 399->431 tests.
+
+## Unreleased — Tripwr false-positive calibration + low-and-slow, 2027-01-02 (local only)
+
+Clean AgentLogs replay (18 shards, 15,406 edit sessions, armed mock
+auto-revoke): generic denial burst double-counted dedicated-rule claim
+events, revoking 97/15,406 session-agents (0.63%), 70 of them for
+2 duplicates + 1 root claim. Dedicated claim/done types now excluded
+from the generic burst: 7/15,406 (0.045%), all genuine 3-conflict
+bursts. Low-and-slow/colluding gaps closed: day/week persistent rules
+for scope probing (6 distinct scopes/24h, 8/week), scoped denial
+(10/24h), claim conflicts (6/24h), credential guessing (10/24h,
+alert-only), revoked-token reuse (3/24h per agent and 3 distinct
+agents/hour, alert-only), and an alert-only aggregate probing rule
+(20 distinct agent/scope pairs/week). No new false revocations in the
+clean replay. 117 -> 131 tests.
+
 ## Suite v4.5 — 2027-01-02
 
 Scopr->Witnesr auto-sealing: verdicts, receipts and conflict stops

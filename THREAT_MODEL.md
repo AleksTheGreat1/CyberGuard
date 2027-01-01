@@ -11,8 +11,15 @@
 ## Does not protect against
 - Tampered logs before ingestion (ship logs from a trusted source;
   set the audit signing key so forged Scopr lines are quarantined)
-- Attacks that stay under thresholds (tune thresholds per environment),
-  including slow-drip bursts spread wider than the window
+- Attacks that stay under thresholds (tune thresholds per environment).
+  Day/week low-and-slow rules catch probing, denial, claim conflicts,
+  credential guessing and revoked-token reuse stretched past the short
+  window (e.g. 1 scope/day, 2 denials per window), and alert-only
+  cross-agent rules correlate split activity; activity slower or
+  thinner than those thresholds (e.g. under 8 distinct denied scopes
+  per week per agent) remains invisible. Audit events carry no owner
+  or source IP, so cross-agent correlation is time+reason only and
+  never auto-revokes
 - Compromise of the Tripwr host or Scopr admin key it holds
 - A hostile config file: `scopr_base_url` may legitimately point at
   localhost/private addresses, so Tripwr validates its shape (no

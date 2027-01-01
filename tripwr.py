@@ -154,6 +154,13 @@ def init_db(db_file):
             "ON logs(agent_id, reason, ts_epoch)",
             "CREATE INDEX IF NOT EXISTS idx_logs_ip_event_ts "
             "ON logs(src_ip, event_type, ts_epoch)",
+            # Long-window / cross-agent correlation (low-and-slow):
+            # distinct agent-scope pairs and revoked-reason agents
+            # must be enumerable without scanning the whole window.
+            "CREATE INDEX IF NOT EXISTS idx_logs_outcome_agent_scope_ts "
+            "ON logs(outcome, agent_id, scope, ts_epoch, authenticated)",
+            "CREATE INDEX IF NOT EXISTS idx_logs_reason_agent_ts "
+            "ON logs(reason, agent_id, ts_epoch)",
             # Recovery scan for crash-orphaned undetected rows must
             # stay cheap on a huge logs table.
             "CREATE INDEX IF NOT EXISTS idx_logs_undetected "
@@ -765,7 +772,7 @@ def _window_max_count(conn, where, params, ts, window, threshold,
 
 def raise_alert(conn, alert_type, details, alerts_file=None,
                 severity="medium", agent_id=None, src_ip=None,
-                alerts_json_file=None):
+                alerts_json_file=None, dedupe_seconds=60):
     ts_epoch = now_epoch()
     ts_iso = iso_now()
     # Sanitise everything that reaches the terminal / alert files /
@@ -796,7 +803,10 @@ def raise_alert(conn, alert_type, details, alerts_file=None,
         " AND ts_epoch >= ? AND ts_epoch <= ?",
         # Upper bound too: a future-dated alert row (clock jump, DB
         # poisoning) otherwise suppresses this alert until that date.
-        (alert_type, agent_id, src_ip, ts_epoch - 60,
+        # Long-window rules pass a longer dedupe so a day-long pattern
+        # does not re-alert every minute; default stays 60s.
+        (alert_type, agent_id, src_ip,
+         ts_epoch - max(0, dedupe_seconds),
          ts_epoch + 300)).fetchone()[0]
     if recent:
         if began:
@@ -1130,6 +1140,66 @@ def retry_pending_revokes(conn, cfg, alerts_file=None,
     return succeeded
 
 
+# Cross-agent aggregate checks scan a long window; under a flood of
+# qualifying events that must not run per event (quadratic CPU is its
+# own DoS). Throttle to one check per 30s of *event* time per process:
+# per-agent rules still fire on every event, the aggregate alert is
+# delayed by at most the throttle, never suppressed outright while
+# qualifying traffic continues.
+_aggregate_last_check = {}
+
+
+def _aggregate_due(kind, ts):
+    last = _aggregate_last_check.get(kind)
+    if last is not None and 0 <= ts - last < 30:
+        return False
+    _aggregate_last_check[kind] = ts
+    return True
+
+
+# Distinct-scope long/week counts scan the agent's scoped-denial
+# history in scope order (the ts filter cannot seek inside the
+# scope index), so running them per event is quadratic under a
+# same-scope flood. Throttle per agent to one check per 60s of
+# event time: short-window probing still fires immediately, and
+# low-and-slow probing (the target) is delayed by at most 60s of
+# event time while qualifying traffic continues.
+_agent_check_last = {}
+
+
+def _agent_check_due(kind, agent, ts):
+    key = (kind, agent)
+    last = _agent_check_last.get(key)
+    if last is not None and 0 <= ts - last < 60:
+        return False
+    if len(_agent_check_last) > 4096:
+        for k in [k for k, t in _agent_check_last.items()
+                  if ts - t >= 60]:
+            del _agent_check_last[k]
+    _agent_check_last[key] = ts
+    return True
+
+
+def _distinct_pairs_in_window(conn, ts, window, threshold):
+    """Distinct (agent_id, scope) authenticated scoped denials in any
+    `window` span containing ts, capped at threshold. Backward and
+    forward anchored counts (out-of-order delivery must not hide a
+    colluding pair), each capped by LIMIT in the DISTINCT subquery."""
+    best = 0
+    for lo, hi in ((ts - window, ts), (ts, ts + window)):
+        row = conn.execute(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT agent_id, scope"
+            " FROM logs WHERE outcome = 'denied'"
+            " AND COALESCE(authenticated, 1) != 0"
+            " AND scope IS NOT NULL AND " + _UNAUTH_SQL +
+            " AND ts_epoch >= ? AND ts_epoch <= ? LIMIT ?)",
+            (lo, hi, max(1, threshold))).fetchone()
+        best = max(best, row[0])
+        if best >= threshold:
+            break
+    return best
+
+
 def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                            alerts_json_file=None):
     """Rules over Scopr audit telemetry: AI-agent behaviour detection."""
@@ -1150,7 +1220,7 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
     window = _cfg_int(cfg, "agent_window_seconds", 300)
     ts = entry["ts_epoch"]
 
-    def fire(alert_type, details, severity):
+    def fire(alert_type, details, severity, dedupe_seconds=60):
         # Round 7: revoke only when the alert actually fired (not on
         # deduped repeats), but DO revoke again on a later fresh burst
         # — an admin-reactivated agent that misbehaves again must not
@@ -1158,7 +1228,8 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         fired = raise_alert(conn, alert_type, details,
                             alerts_file=alerts_file, severity=severity,
                             agent_id=agent,
-                            alerts_json_file=alerts_json_file)
+                            alerts_json_file=alerts_json_file,
+                            dedupe_seconds=dedupe_seconds)
         # Historic-log replay: re-feeding an old signed audit log into a
         # fresh Tripwr must not revoke agents for last month's events.
         stale = entry["ts_epoch"] < now_epoch() - _cfg_int(
@@ -1240,6 +1311,51 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                         f"caller was unauthenticated",
                         alerts_file=alerts_file, severity="critical",
                         agent_id=agent, alerts_json_file=alerts_json_file)
+            # Low-and-slow escalation, still alert-only (the caller is
+            # unauthenticated, so none of this may revoke anyone):
+            # the same revoked identity replayed over a day, and
+            # revoked identities for several agents in an hour
+            # (split/colluding replay). Audit events carry no owner
+            # or source IP, so time+reason is the only correlation
+            # available; do not invent identity linkage beyond it.
+            long_window = _cfg_int(cfg, "agent_long_window_seconds",
+                                   86400)
+            threshold = _cfg_int(cfg, "revoked_reuse_long_threshold", 3)
+            count = _window_max_count(
+                conn, "agent_id = ? AND reason IN"
+                " ('agent_revoked','token_version_obsolete',"
+                "'token_revoked')", (agent,), ts, long_window, threshold)
+            if count >= threshold:
+                raise_alert(
+                    conn, "revoked_agent_activity_persistent",
+                    f"Revoked credentials for agent {agent} presented "
+                    f"{count} times in {long_window} seconds - "
+                    f"persistent replay (alert only, caller was "
+                    f"unauthenticated)",
+                    alerts_file=alerts_file, severity="critical",
+                    agent_id=agent, alerts_json_file=alerts_json_file,
+                    dedupe_seconds=3600)
+            multi_threshold = _cfg_int(
+                cfg, "revoked_reuse_multi_agent_threshold", 3)
+            multi_window = _cfg_int(
+                cfg, "revoked_reuse_multi_window_seconds", 3600)
+            if _aggregate_due("revoked_multi", ts):
+                agents = _window_max_count(
+                    conn, "reason IN ('agent_revoked',"
+                    "'token_version_obsolete','token_revoked')"
+                    " AND agent_id IS NOT NULL", (), ts, multi_window,
+                    multi_threshold, distinct_col="agent_id")
+                if agents >= multi_threshold:
+                    raise_alert(
+                        conn, "revoked_token_reuse_multi_agent",
+                        f"Revoked credentials presented for {agents} "
+                        f"distinct agents in {multi_window} seconds - "
+                        f"possible split/colluding token replay "
+                        f"(alert only, callers were unauthenticated)",
+                        alerts_file=alerts_file, severity="critical",
+                        agent_id=None,
+                        alerts_json_file=alerts_json_file,
+                        dedupe_seconds=3600)
             return
         threshold = _cfg_int(cfg, "agent_denial_threshold", 3)
         count = _window_max_count(
@@ -1254,6 +1370,24 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                         alerts_file=alerts_file, severity="high",
                         agent_id=agent,
                         alerts_json_file=alerts_json_file)
+        # Stretched guessing (2 per window forever) never reached the
+        # short threshold; a day-scale count catches it. Alert-only.
+        long_window = _cfg_int(cfg, "agent_long_window_seconds", 86400)
+        long_threshold = _cfg_int(
+            cfg, "credential_guessing_long_threshold", 10)
+        count = _window_max_count(
+            conn, "agent_id = ? AND authenticated = 0", (agent,),
+            ts, long_window, long_threshold)
+        if count >= long_threshold:
+            raise_alert(conn, "agent_credential_guessing_persistent",
+                        f"{count} failed authentication attempts naming "
+                        f"agent {agent} in {long_window} seconds - "
+                        f"persistent credential guessing (not "
+                        f"auto-revoked: caller was unauthenticated)",
+                        alerts_file=alerts_file, severity="high",
+                        agent_id=agent,
+                        alerts_json_file=alerts_json_file,
+                        dedupe_seconds=3600)
         return
 
     # Rate-limit flood signal from Scopr. Alert only, never auto-revoke:
@@ -1274,10 +1408,21 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         return
 
     if entry.get("outcome") == "denied":
+        # Dedicated-rule event types are excluded from the generic
+        # denial burst: they already have their own thresholds and
+        # severities (duplicate/warning are medium, conflict/root
+        # grabs need 3 of their own). Counting them here too let
+        # 2 duplicates + 1 root claim -- neither revoking alone --
+        # revoke a clean agent (AgentLogs calibration 2027-01-02:
+        # 70 of 97 session-model false revocations were exactly
+        # that mix). Token/scope/contract denials still count.
         threshold = _cfg_int(cfg, "agent_denial_threshold", 3)
         count = _window_max_count(
             conn, "agent_id = ? AND outcome = 'denied'"
             " AND COALESCE(authenticated, 1) != 0"
+            " AND event_type NOT IN ('scopr:claim_conflict',"
+            "'scopr:claim_duplicate','scopr:claim_too_broad',"
+            "'scopr:claim_flood_blocked','scopr:done_claim_false')"
             " AND " + _UNAUTH_SQL,
             (agent,), ts, window, threshold)
         if count >= threshold:
@@ -1295,6 +1440,82 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
             fire("agent_scope_probing",
                  f"Agent {agent} denied across {scopes} distinct scopes in "
                  f"{window} seconds - possible scope probing", "high")
+        # Low-and-slow: probing/denial stretched past the 300s window
+        # (1 scope/hour, 2 per window, 1/day) was completely
+        # invisible. Day- and week-scale rules over *scoped* denials
+        # only: claim denials carry no scope and are common in clean
+        # traffic (calibration: up to 25 denied/24h for a prolific
+        # owner-agent), so an unscoped long count would false-revoke
+        # busy clean agents. Clean AgentLogs traffic contained zero
+        # scoped denials, so these thresholds have no measured
+        # false positives there; legit scope misconfiguration
+        # usually repeats one scope, not many distinct ones.
+        if entry.get("scope"):
+            long_window = _cfg_int(cfg, "agent_long_window_seconds",
+                                   86400)
+            week_window = _cfg_int(cfg, "agent_week_window_seconds",
+                                   604800)
+            scoped_where = ("agent_id = ? AND outcome = 'denied'"
+                            " AND COALESCE(authenticated, 1) != 0"
+                            " AND " + _UNAUTH_SQL +
+                            " AND scope IS NOT NULL")
+            if _agent_check_due("scope_long", agent, ts):
+                long_probe = _cfg_int(
+                    cfg, "scope_probing_long_threshold", 6)
+                scopes = _window_max_count(
+                    conn, scoped_where, (agent,), ts, long_window,
+                    long_probe, distinct_col="scope")
+                if scopes >= long_probe:
+                    fire("agent_scope_probing_persistent",
+                         f"Agent {agent} denied across {scopes} "
+                         f"distinct scopes in {long_window} seconds "
+                         f"- possible low-and-slow scope probing",
+                         "high", dedupe_seconds=3600)
+                # 8, not 10: a 1-scope/day enumerator puts only 8
+                # distinct scopes in any 7-day span (inclusive ends).
+                week_probe = _cfg_int(
+                    cfg, "scope_probing_week_threshold", 8)
+                scopes = _window_max_count(
+                    conn, scoped_where, (agent,), ts, week_window,
+                    week_probe, distinct_col="scope")
+                if scopes >= week_probe:
+                    fire("agent_scope_probing_persistent",
+                         f"Agent {agent} denied across {scopes} "
+                         f"distinct scopes in {week_window} seconds "
+                         f"- possible low-and-slow scope probing",
+                         "high", dedupe_seconds=3600)
+            long_denial = _cfg_int(cfg, "agent_denial_long_threshold",
+                                   10)
+            count = _window_max_count(
+                conn, scoped_where, (agent,), ts, long_window,
+                long_denial)
+            if count >= long_denial:
+                fire("agent_denial_persistent",
+                     f"Agent {agent} denied {count} scoped requests "
+                     f"in {long_window} seconds - persistent denial "
+                     f"pattern", "high", dedupe_seconds=3600)
+            # Colluding/split probing: several agents each staying
+            # under per-agent thresholds while jointly enumerating
+            # scopes. No owner/IP exists in the audit stream, so this
+            # is alert-only (medium, no agent named for revocation):
+            # a busy deployment with widespread scope misconfig can
+            # trip it, which is itself worth an operator look.
+            aggregate_threshold = _cfg_int(
+                cfg, "scope_probing_aggregate_threshold", 20)
+            if _aggregate_due("scope_aggregate", ts):
+                pairs = _distinct_pairs_in_window(
+                    conn, ts, week_window, aggregate_threshold)
+                if pairs >= aggregate_threshold:
+                    raise_alert(
+                        conn, "scope_probing_aggregate",
+                        f"{pairs} distinct agent/scope denials in "
+                        f"{week_window} seconds across all agents - "
+                        f"possible split/colluding scope probing or "
+                        f"widespread scope misconfiguration "
+                        f"(alert only)", alerts_file=alerts_file,
+                        severity="medium", agent_id=None,
+                        alerts_json_file=alerts_json_file,
+                        dedupe_seconds=86400)
 
     # --- Agent Referee sabotage signals ---
     # Turf-war behaviour: repeatedly claiming resources another agent holds.
@@ -1308,6 +1529,22 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                  f"Agent {agent} hit {count} referee claim conflicts in "
                  f"{window} seconds - possible turf-war / sabotage behaviour",
                  "high")
+        # Stretched turf war (2 conflicts per window forever) evaded
+        # the short burst. Calibration: clean agents reaching 6
+        # conflicts/24h were a subset of those already caught by the
+        # short burst, so this adds no measured false revocations.
+        long_window = _cfg_int(cfg, "agent_long_window_seconds", 86400)
+        long_threshold = _cfg_int(cfg, "claim_conflict_long_threshold",
+                                   6)
+        count = _window_max_count(
+            conn, "agent_id = ? AND event_type = 'scopr:claim_conflict'",
+            (agent,), ts, long_window, long_threshold)
+        if count >= long_threshold:
+            fire("agent_claim_conflict_persistent",
+                 f"Agent {agent} hit {count} referee claim conflicts "
+                 f"in {long_window} seconds - possible low-and-slow "
+                 f"turf-war / sabotage behaviour", "high",
+                 dedupe_seconds=3600)
 
     # Lying about completion: false done claims are never benign twice.
     if entry["event_type"] == "scopr:done_claim_false":
@@ -1762,7 +1999,17 @@ def load_config(path):
                 "claim_conflict_threshold", "false_done_threshold",
                 "contract_abuse_threshold", "duplicate_session_threshold",
                 "claim_warning_threshold", "claim_too_broad_threshold",
-                "rate_limit_threshold", "stale_event_seconds"):
+                "rate_limit_threshold", "stale_event_seconds",
+                "agent_long_window_seconds", "agent_week_window_seconds",
+                "scope_probing_long_threshold",
+                "scope_probing_week_threshold",
+                "scope_probing_aggregate_threshold",
+                "agent_denial_long_threshold",
+                "claim_conflict_long_threshold",
+                "credential_guessing_long_threshold",
+                "revoked_reuse_long_threshold",
+                "revoked_reuse_multi_agent_threshold",
+                "revoked_reuse_multi_window_seconds"):
         value = cfg.get(key)
         if value is None:
             continue

@@ -42,6 +42,12 @@ High/critical alerts can auto-revoke the rogue via Scopr
   - `agent_scope_probing` — denials across several distinct scopes
   - `revoked_agent_activity` (critical) — credentials presented after revocation
   - `agent_token_velocity` — abnormal token-minting rate
+  - Low-and-slow variants (`*_persistent`, day/week windows) for probing,
+    denial, claim conflicts, credential guessing and revoked-token reuse
+    stretched past the short window, plus alert-only cross-agent
+    correlation (`scope_probing_aggregate`,
+    `revoked_token_reuse_multi_agent`) for split/colluding activity.
+    Unauthenticated signals never auto-revoke.
 - Idempotent ingestion: Scopr events dedupe per agent on `event_id`, other
   lines on a SHA-256 fingerprint, so re-running over a log never
   double-counts and one agent cannot poison another's event IDs.

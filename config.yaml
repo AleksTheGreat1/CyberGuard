@@ -34,3 +34,21 @@ claim_too_broad_threshold: 3
 # unsigned audit lines. Unset = unsigned stream accepted (trusted log only).
 audit_signing_key_env: SCOPR_AUDIT_SIGNING_KEY
 rate_limit_threshold: 3
+
+# Low-and-slow / colluding detection (2027-01-02 calibration):
+# day- and week-scale rules so probing stretched past the 300s
+# window, split across agents, or replaying revoked tokens slowly
+# is not invisible. Scoped-denial rules only (claim denials carry
+# no scope and are common in clean traffic). Unauthenticated
+# signals (credential guessing, revoked reuse) stay alert-only.
+agent_long_window_seconds: 86400
+agent_week_window_seconds: 604800
+scope_probing_long_threshold: 6
+scope_probing_week_threshold: 8
+scope_probing_aggregate_threshold: 20
+agent_denial_long_threshold: 10
+claim_conflict_long_threshold: 6
+credential_guessing_long_threshold: 10
+revoked_reuse_long_threshold: 3
+revoked_reuse_multi_agent_threshold: 3
+revoked_reuse_multi_window_seconds: 3600
