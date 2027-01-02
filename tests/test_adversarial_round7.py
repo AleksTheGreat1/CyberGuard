@@ -36,6 +36,8 @@ class Round7(unittest.TestCase):
         os.environ["SCOPR_ADMIN_KEY"] = "test-admin"
         self.calls = []
         resp = MagicMock(); resp.status = 200
+        resp.read = MagicMock(
+            return_value=b'{"status": "success"}')
         resp.__enter__ = MagicMock(return_value=resp)
         resp.__exit__ = MagicMock(return_value=False)
         self.resp = resp

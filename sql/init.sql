@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     details TEXT,
     severity TEXT NOT NULL DEFAULT 'medium',
     agent_id TEXT,
-    src_ip TEXT
+    src_ip TEXT,
+    dedupe_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS pending_revokes (

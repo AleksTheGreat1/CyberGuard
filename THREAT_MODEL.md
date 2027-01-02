@@ -11,7 +11,24 @@
   alert always; auto-revoke only when the event signature verifies
   and the event authenticated the named agent as implicated, so an
   unauthenticated event naming a victim cannot frame them
-- With auto-revoke enabled: automatically revokes rogue agents via Scopr
+- With auto-revoke enabled: automatically revokes rogue agents via Scopr.
+  A revoke counts as successful only when the response body positively
+  confirms it (`status: success`/`revoked`/`ok` or `revoked: true`,
+  matching `agent_id` when present); empty, non-JSON, negative or
+  mismatched bodies fail closed and the revoke stays pending for retry
+- Malformed Scopr-shaped lines (non-string/null `agent_id` or
+  `event_type`, trailing junk after the JSON object, a JSON array
+  wrapping the object) are quarantined as `scopr:malformed_event`
+  and alerted with global dedupe, never acted on; generic JSON that
+  does not claim Scopr shape, and duplicate-key/NaN lines, still drop
+- Throttled aggregate/per-agent checks evaluate on the crossing
+  event when it introduces a new distinct pair/scope/identity, so a
+  threshold crossing followed by silence is not suppressed; repeat
+  identities remain throttled and seen-state is LRU-bounded, so a
+  same-identity flood still evaluates at most once per interval.
+  Fractional-second timestamps are preserved in detection windows.
+  Future-dated recent/pending revoke state beyond +300s clock skew
+  is pruned/clamped, so a backwards clock step grants no immunity
 
 ## Does not protect against
 - Tampered logs before ingestion (ship logs from a trusted source;
@@ -53,6 +70,17 @@
   as UTC; hosts logging local time shift SSH events by their offset
   (burst grouping is unaffected). Numeric epoch timestamps in Scopr
   JSON are not accepted; ISO-8601 is required
+- Auto-revoke calls are synchronous: one detection can block for
+  the 2s revoke timeout, and an ingest-triggered retry batch stops
+  starting attempts after ~5s (unattempted revokes stay pending).
+  There is no async revoke worker. At the 1024 pending-revoke cap
+  the newest revoke is refused (logged) rather than evicting the
+  oldest; it re-attempts only on a later fresh burst. Tail mode
+  queues lines hit by transient DB failures (bounded queue: 1024
+  lines / 8MiB, newest refused when full) and carries a partial
+  fragment across rotation, but a fragment whose remainder never
+  arrives, or a queue that stays full through a long outage, can
+  still lose events; run-once reprocessing recovers from the log
 
 ## Assumptions
 Logs are authentic, clocks are roughly synchronised, and auto-revoke is

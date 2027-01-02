@@ -28,6 +28,8 @@ class TestClosedLoop(unittest.TestCase):
         self.conn.close(); self.tmp.cleanup()
     def test_denial_burst_auto_revokes_once(self):
         resp = MagicMock(); resp.status = 200
+        resp.read = MagicMock(
+            return_value=b'{"status": "success"}')
         resp.__enter__ = MagicMock(return_value=resp); resp.__exit__ = MagicMock(return_value=False)
         with patch("tripwr._open_no_redirect", return_value=resp) as mock:
             for i in range(4):

@@ -32,6 +32,8 @@ class FullTest(unittest.TestCase):
         tripwr._recent_revokes.clear()
         self.calls = []
         resp = MagicMock(); resp.status = 200
+        resp.read = MagicMock(
+            return_value=b'{"status": "success"}')
         resp.__enter__ = MagicMock(return_value=resp)
         resp.__exit__ = MagicMock(return_value=False)
         self.resp = resp

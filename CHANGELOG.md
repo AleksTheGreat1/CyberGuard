@@ -1,9 +1,41 @@
 # Changelog
 
+## Suite v4.8 — 2027-01-02
+
+Adversarial round 9: 44 new attacks, 23 vulnerabilities fixed
+(Tripwr burst-and-silence, encoded claim bypass, contract budget).
+Replay extended to 17,241 sessions. 483->564 tests.
+
 ## Suite v4.7 — 2027-01-02
 
 Witnesr key rotation + external tip anchoring (rollback detection),
 Tripwr Witnesr chain-break signals, framing-safe. 431->483 tests.
+
+## Unreleased — Tripwr adversarial round 9, 2027-01-02 (local only)
+
+Probe T1–T16 fixes, not published. Throttled aggregate/per-agent
+checks now also evaluate on the crossing event when it introduces a
+new distinct pair/scope/identity (bounded LRU seen-state; repeat
+identities stay throttled), so a crossing followed by silence is no
+longer suppressed; the per-agent check table is hard-capped.
+Pending-revoke queue refuses the newest at the cap instead of
+evicting the oldest. Revoke success requires positive confirmation
+in the response body (real Scopr `{"status": "success",
+"agent_id": ...}` shape; negative/mismatched/empty/non-JSON bodies
+fail closed and stay pending), revoke timeout 5s→2s and retry
+batches are time-bounded (still synchronous — residual).
+Malformed Scopr-shaped lines (non-string/null identity, trailing
+junk, JSON array) quarantine as `scopr:malformed_event` with global
+alert dedupe instead of dropping silently. Fractional timestamps
+are preserved end to end (SQLite stores them as REAL in the existing
+column; no migration). Future-dated recent/pending revokes are
+pruned/clamped (+300s skew) so a backwards clock step cannot grant
+revoke immunity or immortal pending entries. Tail mode queues
+lines that hit transient DB failures for retry instead of losing
+them, and carries a partial-line fragment across rotation
+(discarding it if the new file starts with a fresh complete event).
+Revoked-credential alerts dedupe per reason, so distinct incidents
+inside 60s both alert. 157 -> 176 tests.
 
 ## Unreleased — Witnesr evidence-integrity signals (local only)
 

@@ -19,6 +19,7 @@ import time
 import sys
 import unicodedata
 import urllib.request
+from collections import OrderedDict, deque
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
@@ -77,7 +78,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     details TEXT,
     severity TEXT NOT NULL DEFAULT 'medium',
     agent_id TEXT,
-    src_ip TEXT
+    src_ip TEXT,
+    dedupe_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS pending_revokes (
@@ -124,7 +126,10 @@ def init_db(db_file):
                      ("detected_epoch", "INTEGER")]:
         _ensure_column(conn, "logs", col, ddl)
     for col, ddl in [("severity", "TEXT NOT NULL DEFAULT 'medium'"),
-                     ("agent_id", "TEXT"), ("src_ip", "TEXT")]:
+                     ("agent_id", "TEXT"), ("src_ip", "TEXT"),
+                     # Round 9: alert dedupe can distinguish distinct
+                     # incidents (e.g. revoked reason) within 60s.
+                     ("dedupe_key", "TEXT")]:
         _ensure_column(conn, "alerts", col, ddl)
     # Dedupe is per-agent: a global event_id index let one agent
     # pre-poison another agent's (predictable) event_ids so the
@@ -304,9 +309,17 @@ def _parse_ts(ts, clamp_future=True):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     try:
-        epoch = int(dt.timestamp())
+        # Round 9 (T12): keep sub-second precision. Flooring to whole
+        # seconds stretched a real 300.05s span into a 300s window
+        # and revoked. The logs.ts_epoch column is declared INTEGER
+        # but SQLite affinity stores fractional values as REAL and
+        # integral values as INTEGER, so no schema migration is
+        # needed and existing rows/indexes keep working.
+        epoch = dt.timestamp()
     except (OverflowError, OSError, ValueError):
         return None
+    if epoch == int(epoch):
+        epoch = int(epoch)
     if not clamp_future:
         return epoch
     return min(epoch, now_epoch() + 300) if epoch <= now_epoch() + 300 \
@@ -458,7 +471,15 @@ def _canonical_witnesr_token(v, source_is_witnesr=False):
     return token if token in WITNESR_EVENTS else None
 
 
-def _load_json_rec(line):
+def _load_json_value(line):
+    """(value, trailing_junk) for a JSON line, or (None, False).
+
+    Round 9 (T10): trailing junk after a complete JSON object and
+    JSON arrays wrapping a Scopr-shaped object used to drop
+    silently. raw_decode lets the caller quarantine those shapes
+    when they claim Scopr telemetry, while genuinely unparseable
+    lines (duplicate keys, NaN constants, deep nesting) still drop.
+    """
     def _no_dupes(pairs):
         # Duplicate keys: json.loads keeps the last, other consumers
         # may keep the first. Ambiguous lines are dropped, never
@@ -473,14 +494,31 @@ def _load_json_rec(line):
     def _no_constants(name):
         raise ValueError(f"non-JSON constant {name}")
 
+    decoder = json.JSONDecoder(object_pairs_hook=_no_dupes,
+                               parse_constant=_no_constants)
     try:
-        rec = json.loads(line, object_pairs_hook=_no_dupes,
-                         parse_constant=_no_constants)
+        value, end = decoder.raw_decode(line)
     except (ValueError, TypeError, RecursionError):
         # Deeply nested JSON raises RecursionError, not ValueError:
         # one crafted line must not kill the detector.
+        return None, False
+    return value, bool(line[end:].strip())
+
+
+def _load_json_rec(line):
+    value, trailing = _load_json_value(line)
+    if trailing:
         return None
-    return rec if isinstance(rec, dict) else None
+    return value if isinstance(value, dict) else None
+
+
+def _claims_scopr_shape(rec):
+    """A JSON object claiming Scopr telemetry shape: both identity
+    fields present (any type), or an explicit source=scopr. Generic
+    JSON from other emitters (neither field) is not claimed."""
+    return isinstance(rec, dict) and (
+        ("event_type" in rec and "agent_id" in rec)
+        or _norm_token(rec.get("source")) == "scopr")
 
 
 def _line_hash(line):
@@ -500,6 +538,16 @@ def _quarantine_entry(line, rec, source, kind):
         event_id = "witnesr:" + _line_hash(line)
         outcome = None
         label = "Witnesr"
+    elif kind == "malformed_event":
+        # Round 9 (T10): structurally malformed Scopr claim. The
+        # claimed identity may be a non-string / attacker-chosen, so
+        # never coerce it into an agent, and outcome=None so the row
+        # cannot count toward any denial/credential rule.
+        agent_id = _s(claimed) if isinstance(claimed, str) else "unknown"
+        agent_id = agent_id or "unknown"
+        event_id = _line_hash(line)
+        outcome = None
+        label = "Scopr"
     else:
         agent_id = _s(claimed) or "unknown"
         event_id = _line_hash(line)
@@ -646,7 +694,17 @@ def _parse_witnesr_rec(line, rec, cfg, token):
 
 def _parse_scopr_rec(line, rec, cfg):
     if not isinstance(rec.get("event_type"), str) \
-            or not isinstance(rec.get("agent_id"), str):
+            or not isinstance(rec.get("agent_id"), str) \
+            or not rec["event_type"].strip() \
+            or not rec["agent_id"].strip():
+        # Round 9 (T10): non-string / null / empty identity fields on
+        # a Scopr-shaped object quarantine (alert, never act) instead
+        # of silently dropping -- a forged-line flood or emitter
+        # schema drift in this shape must be visible. Generic JSON
+        # that does not claim Scopr shape still drops.
+        if _claims_scopr_shape(rec):
+            return _quarantine_entry(line, rec, "scopr",
+                                     "malformed_event")
         return None
     key = _audit_signing_key(cfg)
     source_authenticated = False
@@ -698,8 +756,32 @@ def _parse_scopr_rec(line, rec, cfg):
 
 
 def _parse_json_line(line, cfg=None):
-    rec = _load_json_rec(line)
+    value, trailing = _load_json_value(line)
+    if value is None:
+        return None
+    if isinstance(value, list):
+        # Round 9 (T10): a JSON array wrapping a Scopr-shaped object
+        # is malformed telemetry, not silence.
+        for item in value:
+            if _claims_scopr_shape(item):
+                return _quarantine_entry(line, item, "scopr",
+                                         "malformed_event")
+        return None
+    rec = value if isinstance(value, dict) else None
     if rec is None:
+        return None
+    if trailing:
+        # Complete JSON object + trailing junk: ambiguous line,
+        # quarantine when it claims Scopr/Witnesr shape.
+        if _norm_token(rec.get("source")) == "witnesr" \
+                or _canonical_witnesr_token(
+                    rec.get("event_type"),
+                    _norm_token(rec.get("source")) == "witnesr"):
+            return _quarantine_entry(line, rec, "witnesr",
+                                     "malformed_event")
+        if _claims_scopr_shape(rec):
+            return _quarantine_entry(line, rec, "scopr",
+                                     "malformed_event")
         return None
     source_is_witnesr = _norm_token(rec.get("source")) == "witnesr"
     token = _canonical_witnesr_token(rec.get("event_type"),
@@ -812,7 +894,7 @@ def parse_line(line, cfg=None):
     # A BOM (start of file, or concatenated logs) must not make a
     # JSON/syslog line unparseable and silently dropped.
     line = line.strip().lstrip("\ufeff").strip()
-    if line.startswith("{"):
+    if line.startswith(("{", "[")):
         parsed = parse_scopr_line(line, cfg)
         if parsed:
             return parsed
@@ -918,12 +1000,19 @@ def insert_log(conn, entry):
     event_id = _s(entry.get("event_id")) or hashlib.sha256(
         raw.encode("utf-8", "replace")).hexdigest()
     try:
-        ts_epoch = int(entry["ts_epoch"]) \
+        # Round 9 (T12): preserve fractional seconds (see _parse_ts);
+        # integral values stay ints so existing rows are unchanged.
+        ts_epoch = float(entry["ts_epoch"]) \
             if not isinstance(entry["ts_epoch"], bool) else 0
     except (TypeError, ValueError, OverflowError, KeyError):
         ts_epoch = 0
+    if ts_epoch != ts_epoch or ts_epoch in (float("inf"),
+                                             float("-inf")):
+        ts_epoch = 0
     # Clamp into sqlite's range: an absurd epoch must not crash insert.
     ts_epoch = max(0, min(ts_epoch, 4102444800))  # 1970..2100
+    if ts_epoch == int(ts_epoch):
+        ts_epoch = int(ts_epoch)
     cur = conn.cursor()
     cur.execute(
         "INSERT OR IGNORE INTO logs (ts_epoch, ts_iso, event_type, src_ip,"
@@ -1038,7 +1127,8 @@ def _window_max_count(conn, where, params, ts, window, threshold,
 
 def raise_alert(conn, alert_type, details, alerts_file=None,
                 severity="medium", agent_id=None, src_ip=None,
-                alerts_json_file=None, dedupe_seconds=60):
+                alerts_json_file=None, dedupe_seconds=60,
+                dedupe_key=None):
     ts_epoch = now_epoch()
     ts_iso = iso_now()
     # Sanitise everything that reaches the terminal / alert files /
@@ -1048,6 +1138,10 @@ def raise_alert(conn, alert_type, details, alerts_file=None,
     severity = _s(severity, 32) or "medium"
     agent_id = _s(agent_id)
     src_ip = _s(src_ip, 64)
+    # Round 9 (T16): optional dedupe discriminator (e.g. revoked
+    # reason) so a second distinct incident inside the dedupe
+    # window still alerts; same-incident repeats still dedupe.
+    dedupe_key = _s(dedupe_key, 64)
     details = _sanitize(str(details)[:16384])[:2000]
     cur = conn.cursor()
     # Dedupe: same alert type for same agent/IP within 60s fires once,
@@ -1062,26 +1156,49 @@ def raise_alert(conn, alert_type, details, alerts_file=None,
         began = True
     except sqlite3.OperationalError:
         pass  # already inside a transaction
-    recent = cur.execute(
-        "SELECT COUNT(*) FROM alerts WHERE alert_type = ?"
-        " AND COALESCE(agent_id,'') = COALESCE(?,'')"
-        " AND COALESCE(src_ip,'') = COALESCE(?,'')"
-        " AND ts_epoch >= ? AND ts_epoch <= ?",
-        # Upper bound too: a future-dated alert row (clock jump, DB
-        # poisoning) otherwise suppresses this alert until that date.
-        # Long-window rules pass a longer dedupe so a day-long pattern
-        # does not re-alert every minute; default stays 60s.
-        (alert_type, agent_id, src_ip,
-         ts_epoch - max(0, dedupe_seconds),
-         ts_epoch + 300)).fetchone()[0]
+    try:
+        recent = cur.execute(
+            "SELECT COUNT(*) FROM alerts WHERE alert_type = ?"
+            " AND COALESCE(agent_id,'') = COALESCE(?,'')"
+            " AND COALESCE(src_ip,'') = COALESCE(?,'')"
+            " AND COALESCE(dedupe_key,'') = COALESCE(?,'')"
+            " AND ts_epoch >= ? AND ts_epoch <= ?",
+            # Upper bound too: a future-dated alert row (clock jump, DB
+            # poisoning) otherwise suppresses this alert until that date.
+            # Long-window rules pass a longer dedupe so a day-long pattern
+            # does not re-alert every minute; default stays 60s.
+            (alert_type, agent_id, src_ip, dedupe_key,
+             ts_epoch - max(0, dedupe_seconds),
+             ts_epoch + 300)).fetchone()[0]
+    except sqlite3.OperationalError:
+        # Pre-round-9 alerts table without dedupe_key (init_db
+        # migrates, but a direct conn may not have run it): fall
+        # back to the old dedupe shape rather than losing the alert.
+        recent = cur.execute(
+            "SELECT COUNT(*) FROM alerts WHERE alert_type = ?"
+            " AND COALESCE(agent_id,'') = COALESCE(?,'')"
+            " AND COALESCE(src_ip,'') = COALESCE(?,'')"
+            " AND ts_epoch >= ? AND ts_epoch <= ?",
+            (alert_type, agent_id, src_ip,
+             ts_epoch - max(0, dedupe_seconds),
+             ts_epoch + 300)).fetchone()[0]
+        dedupe_key = None
     if recent:
         if began:
             conn.rollback()
         return False
-    cur.execute(
-        "INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details, severity,"
-        " agent_id, src_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (ts_epoch, ts_iso, alert_type, details, severity, agent_id, src_ip))
+    if dedupe_key is not None:
+        cur.execute(
+            "INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details,"
+            " severity, agent_id, src_ip, dedupe_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ts_epoch, ts_iso, alert_type, details, severity, agent_id,
+             src_ip, dedupe_key))
+    else:
+        cur.execute(
+            "INSERT INTO alerts (ts_epoch, ts_iso, alert_type, details, severity,"
+            " agent_id, src_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (ts_epoch, ts_iso, alert_type, details, severity, agent_id, src_ip))
     conn.commit()
     text = f"[ALERT:{severity}] {ts_iso} {alert_type}: {details}"
     try:
@@ -1201,6 +1318,16 @@ _PENDING_REVOKE_MAX = 1024     # rotating agent_ids cannot grow this
 _PENDING_REVOKE_INTERVAL = 30  # min seconds between retries per agent
 _revoke_inflight = set()
 _revoke_lock = threading.Lock()
+# Round 9 (T6): a slow Scopr must not stall ingest for long. One
+# revoke call times out at 2s (was 5s) and a retry batch stops
+# starting new attempts after ~5s; unattempted agents stay pending.
+# Residual: the call is still synchronous, so one detection can
+# block for the timeout (plus a bounded retry batch on ingest).
+_REVOKE_TIMEOUT = 2
+_REVOKE_BATCH_BUDGET = 5
+# Clock-step guard (T13), mirroring raise_alert's +300s bound:
+# timestamps further than this in the future are clamped/pruned.
+_CLOCK_SKEW = 300
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow redirects with the admin key attached."""
@@ -1208,7 +1335,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _open_no_redirect(req, timeout=5):
+def _open_no_redirect(req, timeout=_REVOKE_TIMEOUT):
     return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
 
 
@@ -1265,11 +1392,39 @@ def revoke_agent_via_scopr(agent_id, cfg):
         data=b"", method="POST",
         headers={"X-Admin-Key": admin_key})
     try:
-        with _open_no_redirect(req, timeout=5) as resp:
-            ok = 200 <= resp.status < 300
+        with _open_no_redirect(req, timeout=_REVOKE_TIMEOUT) as resp:
+            if not (200 <= resp.status < 300):
+                return False
+            body = resp.read(65537)
     except Exception:
         return False
-    return ok
+    # Round 9 (T5): a 2xx status alone is not proof of revocation --
+    # a proxy/captive portal/wrong route can return 200 with a body
+    # saying NOT revoked, and trusting it cleared the pending revoke
+    # and alerted a false 'agent_auto_revoked'. Real Scopr returns
+    # {"status": "success", "agent_id": <id>, "message": ...}.
+    # Require positive confirmation in a JSON object body:
+    # status in {success, revoked, ok} or revoked is True, with no
+    # contradictory field and a matching agent_id when present.
+    # Empty / non-JSON / oversized bodies fail closed: the revoke
+    # stays pending and retries instead of claiming success.
+    if not isinstance(body, (bytes, str)) or len(body) > 65536:
+        return False
+    try:
+        rec = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(rec, dict):
+        return False
+    if "agent_id" in rec and rec["agent_id"] != str(agent_id):
+        return False
+    if "revoked" in rec and rec["revoked"] is not True:
+        return False
+    status = rec.get("status")
+    if status is not None and status not in ("success", "revoked", "ok"):
+        return False
+    return status in ("success", "revoked", "ok") \
+        or rec.get("revoked") is True
 
 
 
@@ -1292,6 +1447,45 @@ def _pending_db(conn, sql, params=()):
         return None
 
 
+def _prune_recent_revokes(now=None):
+    """Drop expired recent-revoke entries and future-dated ones
+    (T13): after a clock step backwards an entry stamped an hour
+    ahead made the agent revoke-immune until wall clock caught up.
+    Entries within +300s skew are kept. Caller holds _revoke_lock
+    (or accepts the small race)."""
+    now = now_epoch() if now is None else now
+    for a in [a for a, t in _recent_revokes.items()
+              if t <= now - 60 or t > now + _CLOCK_SKEW]:
+        del _recent_revokes[a]
+
+
+def _clamp_pending_times(conn=None, now=None):
+    """Clamp future-dated pending-revoke times (T13): a first_failed
+    stamped ahead of a backwards clock step never expired, and a
+    future last_try suppressed retries. Clamp first_failed to now
+    (TTL runs from the clamp) and last_try to retry-due. Caller
+    holds _revoke_lock."""
+    now = now_epoch() if now is None else now
+    for agent, first_failed in list(_pending_revokes.items()):
+        changed = False
+        if first_failed > now + _CLOCK_SKEW:
+            _pending_revokes[agent] = now
+            changed = True
+        last_try = _pending_revoke_last_try.get(agent)
+        if isinstance(last_try, (int, float)) \
+                and last_try > now + _CLOCK_SKEW:
+            _pending_revoke_last_try[agent] = \
+                now - _PENDING_REVOKE_INTERVAL
+            changed = True
+        if changed and conn is not None:
+            _pending_db(conn,
+                        "UPDATE pending_revokes SET first_failed = ?,"
+                        " last_try = ? WHERE agent_id = ?",
+                        (_pending_revokes[agent],
+                         _pending_revoke_last_try.get(agent, now),
+                         agent))
+
+
 def _load_pending_revokes(conn):
     """Merge durable pending revokes into memory (restart recovery).
     Caller holds _revoke_lock. Expired rows are dropped, not revived:
@@ -1300,8 +1494,11 @@ def _load_pending_revokes(conn):
     if conn is None:
         return
     try:
+        # Oldest first (T4): at the cap the newest rows are refused,
+        # never the oldest legitimate pending revoke.
         rows = conn.execute(
             "SELECT agent_id, first_failed, last_try FROM pending_revokes"
+            " ORDER BY first_failed ASC, agent_id ASC"
         ).fetchall()
     except sqlite3.Error:
         return
@@ -1314,6 +1511,11 @@ def _load_pending_revokes(conn):
             _pending_db(conn, "DELETE FROM pending_revokes "
                               "WHERE agent_id = ?", (agent,))
             continue
+        # T13: future-dated rows (clock step) clamp, not immortal.
+        if first_failed > now + _CLOCK_SKEW:
+            first_failed = now
+        if isinstance(last_try, int) and last_try > now + _CLOCK_SKEW:
+            last_try = now - _PENDING_REVOKE_INTERVAL
         if agent not in _pending_revokes:
             if len(_pending_revokes) >= _PENDING_REVOKE_MAX:
                 continue
@@ -1333,11 +1535,15 @@ def _mark_pending_revoke(agent, conn=None):
     inside the same TTL instead of forgetting the revocation."""
     if agent not in _pending_revokes \
             and len(_pending_revokes) >= _PENDING_REVOKE_MAX:
-        oldest = min(_pending_revokes, key=_pending_revokes.get)
-        del _pending_revokes[oldest]
-        _pending_revoke_last_try.pop(oldest, None)
-        _pending_db(conn, "DELETE FROM pending_revokes "
-                          "WHERE agent_id = ?", (oldest,))
+        # Round 9 (T4): refuse the NEWEST at the cap. Evicting the
+        # oldest let a rotating-agent flood silently drop the
+        # legitimate pending revoke closest to retry. The refused
+        # agent is not queued; a later fresh burst re-attempts the
+        # revoke directly via fire().
+        print(f"Tripwr: pending-revoke queue full "
+              f"({_PENDING_REVOKE_MAX}); not queueing revoke for "
+              f"{_sanitize(str(agent))[:128]}", file=sys.stderr)
+        return False
     _pending_revokes.setdefault(agent, now_epoch())
     _pending_revoke_last_try[agent] = now_epoch()
     _pending_db(conn,
@@ -1345,6 +1551,7 @@ def _mark_pending_revoke(agent, conn=None):
                 "last_try) VALUES (?, ?, ?) ON CONFLICT(agent_id) DO "
                 "UPDATE SET last_try = excluded.last_try",
                 (agent, _pending_revokes[agent], now_epoch()))
+    return True
 
 
 def retry_pending_revokes(conn, cfg, alerts_file=None,
@@ -1365,6 +1572,8 @@ def retry_pending_revokes(conn, cfg, alerts_file=None,
     now = now_epoch()
     with _revoke_lock:
         _load_pending_revokes(conn)
+        _prune_recent_revokes(now)
+        _clamp_pending_times(conn, now)
         if not _pending_revokes:
             return 0
         for a in [a for a, ts in _pending_revokes.items()
@@ -1373,17 +1582,30 @@ def retry_pending_revokes(conn, cfg, alerts_file=None,
             _pending_revoke_last_try.pop(a, None)
             _pending_db(conn, "DELETE FROM pending_revokes "
                               "WHERE agent_id = ?", (a,))
-        due = [a for a in _pending_revokes
+        # Oldest first: the longest-waiting revoke retries first.
+        due = [a for a, _ in sorted(_pending_revokes.items(),
+                                    key=lambda kv: kv[1])
                if a not in _recent_revokes and a not in _revoke_inflight
                and _pending_revoke_last_try.get(a, 0)
                <= now - _PENDING_REVOKE_INTERVAL][:max_attempts]
-        for a in due:
-            _revoke_inflight.add(a)
-            _pending_revoke_last_try[a] = now
-            _pending_db(conn, "UPDATE pending_revokes SET last_try = ? "
-                              "WHERE agent_id = ?", (now, a))
     succeeded = 0
+    # Round 9 (T6): bound total batch time. Attempts are claimed one
+    # at a time so agents past the budget keep their old last_try
+    # and stay due for the next invocation instead of being
+    # throttled for an attempt that never happened.
+    deadline = time.monotonic() + _REVOKE_BATCH_BUDGET
     for agent in due:
+        if time.monotonic() >= deadline:
+            break
+        with _revoke_lock:
+            if agent not in _pending_revokes \
+                    or agent in _recent_revokes \
+                    or agent in _revoke_inflight:
+                continue
+            _revoke_inflight.add(agent)
+            _pending_revoke_last_try[agent] = now
+            _pending_db(conn, "UPDATE pending_revokes SET last_try = ? "
+                              "WHERE agent_id = ?", (now, agent))
         try:
             revoked = revoke_agent_via_scopr(agent, cfg)
         finally:
@@ -1412,15 +1634,78 @@ def retry_pending_revokes(conn, cfg, alerts_file=None,
 # per-agent rules still fire on every event, the aggregate alert is
 # delayed by at most the throttle, never suppressed outright while
 # qualifying traffic continues.
+#
+# Round 9 (T1/T2/T3): "while traffic continues" was the hole -- a
+# crossing inside the throttle window followed by silence was never
+# re-evaluated (20 pairs in 20s, then nothing: no alert). A check now
+# also runs inside the throttle window when the event introduces a
+# NEW distinct identity (agent/scope pair, scope, revoked agent)
+# since the last evaluation, so the crossing event itself triggers
+# evaluation. Repeat identities stay throttled, so a same-scope /
+# same-pair flood still evaluates at most once per interval, and
+# each bypass evaluation is capped at its rule threshold. Seen
+# state is bounded: _throttle_seen is an LRU capped at
+# _THROTTLE_SEEN_MAX entries (evicting the oldest identity can only
+# cause an extra evaluation, never a missed one), and generations
+# are unique tokens so resetting a check never needs a scan.
 _aggregate_last_check = {}
+_throttle_seen = OrderedDict()       # (check_key, identity) -> generation
+_throttle_generation = OrderedDict()  # check_key -> generation token
+_throttle_gen_counter = [0]
+_THROTTLE_SEEN_MAX = 16384
+_AGENT_CHECK_MAX = 4096
 
 
-def _aggregate_due(kind, ts):
-    last = _aggregate_last_check.get(kind)
-    if last is not None and 0 <= ts - last < 30:
+def _throttle_due(last_checks, last_key, check_key, ts, interval,
+                  identity=None, last_cap=None):
+    last = last_checks.get(last_key)
+    if last is None or not (0 <= ts - last < interval):
+        # Due by time (or first check): new generation, so identities
+        # seen before this evaluation do not suppress a bypass.
+        _throttle_gen_counter[0] += 1
+        generation = _throttle_gen_counter[0]
+        _throttle_generation[check_key] = generation
+        _throttle_generation.move_to_end(check_key)
+        while len(_throttle_generation) > _AGENT_CHECK_MAX + 16:
+            _throttle_generation.popitem(last=False)
+        if identity is not None:
+            _throttle_seen[(check_key, identity)] = generation
+            _throttle_seen.move_to_end((check_key, identity))
+            while len(_throttle_seen) > _THROTTLE_SEEN_MAX:
+                _throttle_seen.popitem(last=False)
+        last_checks[last_key] = ts
+        if isinstance(last_checks, OrderedDict):
+            last_checks.move_to_end(last_key)
+        if last_cap is not None:
+            while len(last_checks) > last_cap:
+                last_checks.popitem(last=False)
+        return True
+    if identity is None:
         return False
-    _aggregate_last_check[kind] = ts
+    generation = _throttle_generation.get(check_key)
+    if generation is not None \
+            and _throttle_seen.get((check_key, identity)) == generation:
+        return False  # repeat identity: distinct count cannot rise
+    # New distinct identity since last evaluation: evaluate now, on
+    # the crossing event, instead of waiting for traffic that may
+    # never come. Bounded by the seen LRU cap above.
+    if generation is None:
+        _throttle_gen_counter[0] += 1
+        generation = _throttle_gen_counter[0]
+        _throttle_generation[check_key] = generation
+    _throttle_seen[(check_key, identity)] = generation
+    _throttle_seen.move_to_end((check_key, identity))
+    while len(_throttle_seen) > _THROTTLE_SEEN_MAX:
+        _throttle_seen.popitem(last=False)
+    last_checks[last_key] = ts
+    if isinstance(last_checks, OrderedDict):
+        last_checks.move_to_end(last_key)
     return True
+
+
+def _aggregate_due(kind, ts, identity=None):
+    return _throttle_due(_aggregate_last_check, kind,
+                         ("aggregate", kind), ts, 30, identity)
 
 
 # Distinct-scope long/week counts scan the agent's scoped-denial
@@ -1429,21 +1714,31 @@ def _aggregate_due(kind, ts):
 # same-scope flood. Throttle per agent to one check per 60s of
 # event time: short-window probing still fires immediately, and
 # low-and-slow probing (the target) is delayed by at most 60s of
-# event time while qualifying traffic continues.
-_agent_check_last = {}
+# event time while qualifying traffic continues. Round 9: a new
+# distinct scope bypasses the throttle (T2), and the per-agent
+# table is hard-capped with LRU eviction (T9) -- rotating agents
+# stamped "now" previously grew it without bound.
+_agent_check_last = OrderedDict()
 
 
-def _agent_check_due(kind, agent, ts):
+def _agent_check_due(kind, agent, ts, scope=None):
     key = (kind, agent)
-    last = _agent_check_last.get(key)
-    if last is not None and 0 <= ts - last < 60:
-        return False
-    if len(_agent_check_last) > 4096:
-        for k in [k for k, t in _agent_check_last.items()
-                  if ts - t >= 60]:
-            del _agent_check_last[k]
-    _agent_check_last[key] = ts
-    return True
+    if key not in _agent_check_last \
+            and len(_agent_check_last) >= _AGENT_CHECK_MAX:
+        # Prune expired entries from the LRU front first (bounded:
+        # stop at the first fresh entry, so a rotating-agent flood
+        # at one timestamp cannot force a full scan per event); if
+        # every entry is fresh, _throttle_due evicts the
+        # least-recently-checked -- their next event simply
+        # evaluates immediately, the safe direction.
+        while _agent_check_last:
+            oldest_key = next(iter(_agent_check_last))
+            if ts - _agent_check_last[oldest_key] < 60:
+                break
+            del _agent_check_last[oldest_key]
+    return _throttle_due(_agent_check_last, key,
+                         ("agent", kind, agent), ts, 60, scope,
+                         last_cap=_AGENT_CHECK_MAX)
 
 
 def _distinct_pairs_in_window(conn, ts, window, threshold):
@@ -1542,10 +1837,10 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         # and retries on later hits for up to 10 minutes.
         with _revoke_lock:
             # Prune so rotating agent_ids cannot grow these dicts
-            # forever in a long-lived --tail process.
-            for _a in [a for a, t in _recent_revokes.items()
-                       if t <= now_epoch() - 60]:
-                del _recent_revokes[_a]
+            # forever in a long-lived --tail process. T13: also
+            # prune/clamp future-dated entries (clock step back).
+            _prune_recent_revokes()
+            _clamp_pending_times(conn)
             for _a in [a for a, t in _pending_revokes.items()
                        if t <= now_epoch() - _PENDING_REVOKE_TTL]:
                 del _pending_revokes[_a]
@@ -1651,11 +1946,17 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
 
     # Quarantined forged/unsigned audit lines: alert, never auto-revoke
     # (the claimed agent_id is attacker-controlled).
-    if entry["event_type"] == "scopr:audit_signature_invalid":
+    if entry["event_type"] in ("scopr:audit_signature_invalid",
+                               "scopr:malformed_event"):
         # Dedupe globally (agent_id=None): the claimed agent is
         # attacker-controlled, so rotating it must not mint an alert
         # (and a DB row / alerts-file line) per forged log line.
-        raise_alert(conn, "audit_signature_invalid",
+        malformed = entry["event_type"] == "scopr:malformed_event"
+        raise_alert(conn,
+                    "scopr_malformed_event" if malformed
+                    else "audit_signature_invalid",
+                    "Malformed Scopr audit line quarantined; "
+                    "not acted on" if malformed else
                     "Forged or unsigned Scopr audit line quarantined; "
                     "not acted on", alerts_file=alerts_file,
                     severity="high", agent_id=None,
@@ -1675,7 +1976,10 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                         f"revocation ({entry['reason']}) - alert only, "
                         f"caller was unauthenticated",
                         alerts_file=alerts_file, severity="critical",
-                        agent_id=agent, alerts_json_file=alerts_json_file)
+                        agent_id=agent, alerts_json_file=alerts_json_file,
+                        # T16: distinct revoked reasons are distinct
+                        # incidents, not dedupe repeats.
+                        dedupe_key=entry["reason"])
             # Low-and-slow escalation, still alert-only (the caller is
             # unauthenticated, so none of this may revoke anyone):
             # the same revoked identity replayed over a day, and
@@ -1704,7 +2008,7 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                 cfg, "revoked_reuse_multi_agent_threshold", 3)
             multi_window = _cfg_int(
                 cfg, "revoked_reuse_multi_window_seconds", 3600)
-            if _aggregate_due("revoked_multi", ts):
+            if _aggregate_due("revoked_multi", ts, identity=agent):
                 agents = _window_max_count(
                     conn, "reason IN ('agent_revoked',"
                     "'token_version_obsolete','token_revoked')"
@@ -1725,7 +2029,13 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
         threshold = _cfg_int(cfg, "agent_denial_threshold", 3)
         count = _window_max_count(
             conn, "agent_id = ? AND authenticated = 0"
-            " AND event_type LIKE 'scopr:%'", (agent,),
+            " AND event_type LIKE 'scopr:%'"
+            # Quarantined forged/malformed rows name an
+            # attacker-chosen agent; they must not mint a
+            # credential-guessing alert against that victim.
+            " AND event_type NOT IN"
+            " ('scopr:audit_signature_invalid',"
+            "'scopr:malformed_event')", (agent,),
             ts, window, threshold)
         if count >= threshold:
             raise_alert(conn, "agent_credential_guessing",
@@ -1743,7 +2053,13 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
             cfg, "credential_guessing_long_threshold", 10)
         count = _window_max_count(
             conn, "agent_id = ? AND authenticated = 0"
-            " AND event_type LIKE 'scopr:%'", (agent,),
+            " AND event_type LIKE 'scopr:%'"
+            # Quarantined forged/malformed rows name an
+            # attacker-chosen agent; they must not mint a
+            # credential-guessing alert against that victim.
+            " AND event_type NOT IN"
+            " ('scopr:audit_signature_invalid',"
+            "'scopr:malformed_event')", (agent,),
             ts, long_window, long_threshold)
         if count >= long_threshold:
             raise_alert(conn, "agent_credential_guessing_persistent",
@@ -1826,7 +2142,8 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
                             " AND COALESCE(authenticated, 1) != 0"
                             " AND " + _UNAUTH_SQL +
                             " AND scope IS NOT NULL")
-            if _agent_check_due("scope_long", agent, ts):
+            if _agent_check_due("scope_long", agent, ts,
+                                scope=_s(entry.get("scope"))):
                 long_probe = _cfg_int(
                     cfg, "scope_probing_long_threshold", 6)
                 scopes = _window_max_count(
@@ -1869,7 +2186,9 @@ def detect_agent_anomalies(conn, entry, cfg, alerts_file=None,
             # trip it, which is itself worth an operator look.
             aggregate_threshold = _cfg_int(
                 cfg, "scope_probing_aggregate_threshold", 20)
-            if _aggregate_due("scope_aggregate", ts):
+            if _aggregate_due(
+                    "scope_aggregate", ts,
+                    identity=(agent, _s(entry.get("scope")))):
                 pairs = _distinct_pairs_in_window(
                     conn, ts, week_window, aggregate_threshold)
                 if pairs >= aggregate_threshold:
@@ -2099,7 +2418,103 @@ def process_file(path, conn, cfg, follow=False):
     _recover_undetected(conn, cfg, alerts_file, alerts_json_file)
     fh = _open_log(path)
     pending = ""       # partial line held back in follow mode
+    carry = ""         # partial fragment carried across rotation (T15)
     discarding = False  # inside an oversized line, skip to newline
+    # Round 9 (T14): follow-mode lines whose insert/detection hit a
+    # transient DB failure are queued and retried instead of being
+    # skipped forever as the tail offset advances past them.
+    # Bounded by line count and total characters; at the cap the
+    # newest line is refused loudly (oldest are closest to retry).
+    retry_queue = deque()  # [line, next_retry_monotonic]
+    retry_chars = [0]
+    _RETRY_QUEUE_MAX = 1024
+    _RETRY_QUEUE_CHARS = 8 * 1024 * 1024
+
+    def _transient_db_error(e):
+        return isinstance(e, sqlite3.OperationalError) and any(
+            k in str(e).lower() for k in
+            ("full", "locked", "readonly", "read-only", "busy"))
+
+    def _process_line(line, insert_attempts):
+        parsed = parse_line(line, cfg)
+        if not parsed:
+            return
+        # Transient DB failure (disk full, lock held past
+        # busy_timeout) must not silently drop the line as the tail
+        # offset advances past it: retry a few times with backoff;
+        # follow mode then queues it (T14), run-once reprocess
+        # recovers it via dedupe.
+        row_id = None
+        for attempt in range(insert_attempts):
+            try:
+                row_id = insert_log(conn, parsed)
+                break
+            except sqlite3.OperationalError as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if attempt == insert_attempts - 1 \
+                        or not _transient_db_error(e):
+                    raise
+                time.sleep(0.5 * (2 ** attempt))
+        if row_id is not None:
+            if _claim_detection(conn, row_id):
+                _detect_entry(conn, parsed, cfg, alerts_file,
+                              alerts_json_file)
+                _finish_detection(conn, row_id)
+        else:
+            # Duplicate line: normally already detected, but if its
+            # stored row never finished detection (crash), run it
+            # now -- from the stored row, not this replayed variant.
+            event_id = _s(parsed.get("event_id")) or \
+                hashlib.sha256(
+                    (parsed.get("raw") or "").encode(
+                        "utf-8", "replace")).hexdigest()
+            row = conn.execute(
+                "SELECT id, detected FROM logs WHERE"
+                " COALESCE(agent_id, '') = COALESCE(?, '')"
+                " AND event_id = ?",
+                (_s(parsed.get("agent_id")), event_id)
+            ).fetchone()
+            if row and row[1] != 1 and \
+                    _claim_detection(conn, row[0]):
+                entry = _stored_entry(conn, row[0])
+                if entry is not None:
+                    _detect_entry(conn, entry, cfg,
+                                  alerts_file,
+                                  alerts_json_file)
+                _finish_detection(conn, row[0])
+
+    def _enqueue_retry(line):
+        if len(retry_queue) >= _RETRY_QUEUE_MAX \
+                or retry_chars[0] + len(line) > _RETRY_QUEUE_CHARS:
+            print(f"Tripwr: tail retry queue full in {path}; "
+                  "dropping newest unprocessable line",
+                  file=sys.stderr)
+            return
+        retry_queue.append([line, time.monotonic() + 0.5])
+        retry_chars[0] += len(line)
+
+    def _drain_retry_queue():
+        while retry_queue \
+                and retry_queue[0][1] <= time.monotonic():
+            line = retry_queue[0][0]
+            try:
+                _process_line(line, insert_attempts=1)
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if _transient_db_error(e):
+                    retry_queue[0][1] = time.monotonic() + 0.5
+                    return  # preserve order; retry on a later poll
+                print(f"Tripwr: skipping unprocessable line in {path}: "
+                      f"{_sanitize(str(e))[:200]}", file=sys.stderr)
+            retry_queue.popleft()
+            retry_chars[0] -= len(line)
+
     try:
         inode = os.fstat(fh.fileno()).st_ino
         dev = os.fstat(fh.fileno()).st_dev
@@ -2127,6 +2542,8 @@ def process_file(path, conn, cfg, follow=False):
                 dev = os.fstat(fh.fileno()).st_dev
                 last_size = os.fstat(fh.fileno()).st_size
                 tail_fp = None
+                if pending and not discarding:
+                    carry = (carry + pending)[:1048576]
                 pending = ""
                 discarding = False
                 continue
@@ -2135,11 +2552,13 @@ def process_file(path, conn, cfg, follow=False):
                 # as many reads/writes as that takes. The remainder
                 # must never be parsed as a fresh line.
                 pending = ""
+                carry = ""
                 discarding = not chunk.endswith("\n")
                 continue
             if not chunk:
                 if not follow:
                     break
+                _drain_retry_queue()
                 retry_pending_revokes(
                     conn, cfg, alerts_file=alerts_file,
                     alerts_json_file=alerts_json_file)
@@ -2191,6 +2610,13 @@ def process_file(path, conn, cfg, follow=False):
                     dev = os.fstat(fh.fileno()).st_dev
                     last_size = os.fstat(fh.fileno()).st_size
                     tail_fp = None
+                    # T15: carry a partial fragment into the new
+                    # file instead of discarding it; the first
+                    # complete line decides (see below) whether it
+                    # is the remainder of the split event or a
+                    # fresh line.
+                    if pending and not discarding:
+                        carry = (carry + pending)[:1048576]
                     pending = ""
                     discarding = False
                 else:
@@ -2221,68 +2647,42 @@ def process_file(path, conn, cfg, follow=False):
                 continue
             line = pending + chunk
             pending = ""
+            if carry:
+                # T15: first complete line after rotation. If it is
+                # a real event on its own, the new file started
+                # fresh and the fragment is discarded; otherwise
+                # try fragment+line (the split event's remainder).
+                alone = parse_line(line, cfg)
+                if not alone or alone.get("event_type") == "info":
+                    combined = carry + line
+                    if parse_line(combined, cfg):
+                        line = combined
+                carry = ""
+            if follow:
+                _drain_retry_queue()
             try:
-                parsed = parse_line(line, cfg)
-                if parsed:
-                    # Transient DB failure (disk full, lock held past
-                    # busy_timeout) must not silently drop the line
-                    # as the tail offset advances past it: retry a
-                    # few times with backoff, then skip loudly (a
-                    # run-once reprocess recovers it via dedupe).
-                    row_id = None
-                    for attempt in range(4):
-                        try:
-                            row_id = insert_log(conn, parsed)
-                            break
-                        except sqlite3.OperationalError as e:
-                            try:
-                                conn.rollback()
-                            except Exception:
-                                pass
-                            msg = str(e).lower()
-                            if attempt == 3 or not any(
-                                    k in msg for k in
-                                    ("full", "locked", "readonly",
-                                     "read-only", "busy")):
-                                raise
-                            time.sleep(0.5 * (2 ** attempt))
-                    if row_id is not None:
-                        if _claim_detection(conn, row_id):
-                            _detect_entry(conn, parsed, cfg, alerts_file,
-                                          alerts_json_file)
-                            _finish_detection(conn, row_id)
-                    else:
-                        # Duplicate line: normally already detected,
-                        # but if its stored row never finished
-                        # detection (crash), run it now -- from the
-                        # stored row, not this replayed variant.
-                        event_id = _s(parsed.get("event_id")) or \
-                            hashlib.sha256(
-                                (parsed.get("raw") or "").encode(
-                                    "utf-8", "replace")).hexdigest()
-                        row = conn.execute(
-                            "SELECT id, detected FROM logs WHERE"
-                            " COALESCE(agent_id, '') = COALESCE(?, '')"
-                            " AND event_id = ?",
-                            (_s(parsed.get("agent_id")), event_id)
-                        ).fetchone()
-                        if row and row[1] != 1 and \
-                                _claim_detection(conn, row[0]):
-                            entry = _stored_entry(conn, row[0])
-                            if entry is not None:
-                                _detect_entry(conn, entry, cfg,
-                                              alerts_file,
-                                              alerts_json_file)
-                            _finish_detection(conn, row[0])
+                _process_line(line,
+                              insert_attempts=2 if follow else 4)
             except Exception as e:
                 # One poisoned line / DB hiccup / broken alerts path
                 # must never kill the detector for every later line.
+                # T14: transient DB failures in follow mode queue
+                # for retry instead of losing the event permanently;
+                # run-once keeps skip-loudly + reprocess recovery.
                 try:
                     conn.rollback()
                 except Exception:
                     pass
-                print(f"Tripwr: skipping unprocessable line in {path}: "
-                      f"{_sanitize(str(e))[:200]}", file=sys.stderr)
+                if follow and _transient_db_error(e):
+                    _enqueue_retry(line)
+                    print(f"Tripwr: queueing line in {path} for "
+                          f"retry after DB failure: "
+                          f"{_sanitize(str(e))[:200]}",
+                          file=sys.stderr)
+                else:
+                    print(f"Tripwr: skipping unprocessable line in "
+                          f"{path}: {_sanitize(str(e))[:200]}",
+                          file=sys.stderr)
     finally:
         fh.close()
 
